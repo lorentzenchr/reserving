@@ -1,0 +1,460 @@
+import pickle
+
+import numpy as np
+import polars as pl
+import pytest
+import sklearn
+from numpy.testing import assert_allclose
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_absolute_percentage_error,
+    mean_squared_error,
+    r2_score,
+)
+from sklearn.model_selection import GridSearchCV, cross_val_score, cross_validate
+
+from reserving import (
+    ChainLadder,
+    DiagonalSplit,
+    WhittakerHenderson,
+    make_scorer,
+    to_incremental,
+)
+from reserving.datasets import load_mortgage, load_taylor_ashe
+
+from ._helpers import random_triangle, stack
+
+
+@pytest.fixture
+def two_lobs():
+    df = stack(motor=load_taylor_ashe(), mortgage=load_mortgage())
+    return df.drop("claims"), df["claims"]
+
+
+# ----------------------------------------------------------------------------
+# DiagonalSplit
+# ----------------------------------------------------------------------------
+def test_diagonal_split(taylor_ashe):
+    X, _ = taylor_ashe
+    cv = DiagonalSplit(n_splits=3)
+    assert cv.get_n_splits() == 3
+    assert cv.get_n_splits(X, None, None) == 3
+    splits = list(cv.split(X))
+    assert len(splits) == 3
+    position = (X["origin"] + X["dev"]).to_numpy()
+    for (train, test), cut in zip(splits, [8, 9, 10], strict=True):
+        assert train.dtype == np.intp
+        assert test.dtype == np.intp
+        # Train on everything up to a diagonal, test on the next one.
+        assert sorted(train) == np.flatnonzero(position <= cut).tolist()
+        assert set(position[test]) == {cut + 1}
+        test_cells = X[test]
+        # The new origin period has no previous cell to start from, and the
+        # next lag of the oldest origin period has no factor.
+        assert test_cells["origin"].sort().to_list() == list(range(2, cut))
+        assert test_cells["dev"].max() == cut - 1
+        assert test_cells["dev"].min() == 2
+    # The last split tests on the latest diagonal.
+    assert position[splits[-1][1]].max() == position.max()
+
+
+@pytest.mark.parametrize("test_size", [1, 2, 3])
+@pytest.mark.parametrize("group_by", [None, "lob"])
+def test_test_cells_can_be_predicted(taylor_ashe, two_lobs, test_size, group_by):
+    X, y = taylor_ashe if group_by is None else two_lobs
+    cv = DiagonalSplit(n_splits=2, test_size=test_size, group_by=group_by)
+    for train, test in cv.split(X):
+        assert len(set(train) & set(test)) == 0
+        assert len(set(test)) == len(test) > 0
+        cl = ChainLadder(group_by=group_by).fit(X[train], y[train])
+        y_pred = cl.predict(X[test])
+        assert np.isfinite(y_pred).all()
+        # None of them is a training cell.
+        assert not np.any(y_pred == y[test].to_numpy())
+
+
+@pytest.mark.parametrize("n_origins", [4, 5, 8])
+@pytest.mark.parametrize("n_splits", [1, 2])
+@pytest.mark.parametrize("test_size", [1, 2])
+def test_diagonal_split_for_triangles_of_any_size(n_origins, n_splits, test_size):
+    """Every test cell is a later cell that the training set can predict."""
+    if n_splits * test_size > n_origins - 2:
+        pytest.skip("too few diagonals")
+    df = random_triangle(np.random.default_rng(n_origins), n_origins)
+    X, y = df.select("origin", "dev"), df["claims"]
+    position = (X["origin"] + X["dev"]).to_numpy()
+    splits = list(DiagonalSplit(n_splits, test_size=test_size).split(X))
+    assert len(splits) == n_splits
+    for train, test in splits:
+        assert position[test].min() > position[train].max()
+        cl = ChainLadder().fit(X[train], y[train])
+        assert np.isfinite(cl.predict(X[test])).all()
+    # With one diagonal per test set, the last one is the latest diagonal. With
+    # more, the later diagonals of a test set may need factors of lags that the
+    # training set has not reached yet.
+    if test_size == 1:
+        assert position[splits[-1][1]].max() == position.max()
+
+
+def test_diagonal_split_test_size(taylor_ashe):
+    X, _ = taylor_ashe
+    position = (X["origin"] + X["dev"]).to_numpy()
+    splits = list(DiagonalSplit(n_splits=2, test_size=3).split(X))
+    for (train, test), cut in zip(splits, [5, 8], strict=True):
+        assert position[train].max() == cut
+        assert set(position[test]) == {cut + 1, cut + 2, cut + 3}
+
+
+def test_diagonal_split_groups(two_lobs):
+    """All groups share the calendar time, i.e. are split at the same diagonals."""
+    X, _ = two_lobs
+    # Mortgage ends one diagonal earlier than motor.
+    position = (X["origin"] + X["dev"]).to_numpy()
+    lob = X["lob"].to_numpy()
+    (train, test), (last_train, last_test) = DiagonalSplit(2, group_by="lob").split(X)
+    assert position[train].max() == 9
+    assert set(position[test]) == {10}
+    assert set(lob[test]) == {"motor", "mortgage"}
+    assert set(position[last_test]) == {11}
+    assert set(lob[last_test]) == {"motor"}
+    assert set(lob[last_train]) == {"motor", "mortgage"}
+    # Reachable lags are determined per group.
+    first_test = X[test]
+    assert first_test.filter(lob="motor")["dev"].max() == 8
+    assert first_test.filter(lob="mortgage")["dev"].max() == 8
+
+
+def test_diagonal_split_origin_length():
+    """Annual origin periods with quarterly development."""
+    rows = [(year, quarter) for year in range(3) for quarter in range(12 - 4 * year)]
+    X = pl.DataFrame(rows, schema=["origin", "dev"], orient="row")
+    position = (4 * X["origin"] + X["dev"]).to_numpy()
+    cv = DiagonalSplit(n_splits=2, test_size=2, origin_length=4)
+    (train, test), (last_train, last_test) = cv.split(X)
+    assert position[train].max() == 7
+    assert set(position[test]) == {8, 9}
+    assert position[last_train].max() == 9
+    assert set(position[last_test]) == {10, 11}
+    # Year 2 starts after the first training set, so it has no cell to start
+    # from in the first test set.
+    assert X[test].filter(origin=2).rows() == []
+    assert X[last_train].filter(origin=2).rows() == [(2, 0), (2, 1)]
+    assert X[last_test].filter(origin=2).rows() == [(2, 2), (2, 3)]
+
+
+def test_diagonal_split_other_columns_and_row_order(taylor_ashe):
+    X, _ = taylor_ashe
+    shuffled = X.sample(fraction=1.0, shuffle=True, seed=0).rename(
+        {"origin": "year", "dev": "lag"}
+    )
+    cv = DiagonalSplit(n_splits=2, origin="year", dev="lag")
+    for (train, test), (ref_train, ref_test) in zip(
+        cv.split(shuffled), DiagonalSplit(n_splits=2).split(X), strict=True
+    ):
+        assert sorted(shuffled[train].rows()) == sorted(X[ref_train].rows())
+        assert sorted(shuffled[test].rows()) == sorted(X[ref_test].rows())
+
+
+def test_diagonal_split_errors(taylor_ashe):
+    X, _ = taylor_ashe
+    with pytest.raises(ValueError, match="Split 1 of 9 has an empty training or test"):
+        list(DiagonalSplit(n_splits=9).split(X))
+    with pytest.raises(ValueError, match="too few diagonals for n_splits=3 and test"):
+        list(DiagonalSplit(n_splits=3, test_size=4).split(X))
+    assert len(list(DiagonalSplit(n_splits=8).split(X))) == 8
+    for params in ({"n_splits": 0}, {"test_size": 0}, {"origin_length": 1.5}):
+        with pytest.raises(ValueError, match="must be a positive integer"):
+            list(DiagonalSplit(**params).split(X))
+    with pytest.raises(ValueError, match=r"X is missing the columns \['lob'\]"):
+        list(DiagonalSplit(group_by="lob").split(X))
+    with pytest.raises(TypeError, match=r"X must be a polars\.DataFrame"):
+        list(DiagonalSplit().split(X.to_numpy()))
+
+
+def test_diagonal_split_repr():
+    assert repr(DiagonalSplit(2, group_by="lob")) == (
+        "DiagonalSplit(n_splits=2, test_size=1, origin='origin', dev='dev', "
+        "group_by='lob', origin_length=1)"
+    )
+
+
+# ----------------------------------------------------------------------------
+# make_scorer
+# ----------------------------------------------------------------------------
+@pytest.fixture
+def backtest(two_lobs):
+    """A model fitted on all but the latest 2 diagonals, and these as test set."""
+    X, y = two_lobs
+    train, test = next(iter(DiagonalSplit(1, test_size=2, group_by="lob").split(X)))
+    cl = ChainLadder(group_by="lob").fit(X[train], y[train])
+    X_test, y_test = X[test], y[test]
+    frame = X_test.with_columns(actual=y_test, predicted=pl.Series(cl.predict(X_test)))
+    return cl, X_test, y_test, frame
+
+
+def test_scorer_per_cell(backtest):
+    cl, X_test, y_test, frame = backtest
+    scorer = make_scorer(mean_absolute_error, group_by="lob")
+    expected = (frame["actual"] - frame["predicted"]).abs().mean()
+    assert_allclose(scorer(cl, X_test, y_test), -expected)
+    assert isinstance(scorer(cl, X_test, y_test), float)
+
+
+def test_scorer_sign_and_kwargs(backtest):
+    cl, X_test, y_test, frame = backtest
+    scorer = make_scorer(r2_score, greater_is_better=True, group_by="lob")
+    assert_allclose(
+        scorer(cl, X_test, y_test), r2_score(frame["actual"], frame["predicted"])
+    )
+    # Additional arguments are passed to the metric.
+    weights = np.arange(1.0, frame.height + 1)
+    scorer = make_scorer(mean_squared_error, group_by="lob", sample_weight=weights)
+    expected = mean_squared_error(
+        frame["actual"], frame["predicted"], sample_weight=weights
+    )
+    assert_allclose(scorer(cl, X_test, y_test), -expected)
+
+
+def test_scorer_latest_cells(backtest):
+    """The latest cell of an origin period is the best proxy of its ultimate."""
+    cl, X_test, y_test, frame = backtest
+    scorer = make_scorer(mean_absolute_percentage_error, cells="latest", group_by="lob")
+    latest = frame.filter(pl.col("dev") == pl.col("dev").max().over("lob", "origin"))
+    assert latest.height < frame.height
+    assert latest.height == frame.select("lob", "origin").n_unique()
+    expected = (
+        ((latest["actual"] - latest["predicted"]) / latest["actual"]).abs().mean()
+    )
+    assert_allclose(scorer(cl, X_test, y_test), -expected)
+
+
+def test_scorer_incremental(backtest, two_lobs):
+    cl, X_test, y_test, frame = backtest
+    X, y = two_lobs
+    scorer = make_scorer(mean_absolute_error, scale="incremental", group_by="lob")
+    cells = ["lob", "origin", "dev"]
+    actual = to_incremental(X.with_columns(actual=y), "actual", group_by="lob")
+    predicted = cl.predict_development().select(*cells, predicted="incremental")
+    expected = (
+        X_test.join(actual, on=cells, how="left")
+        .join(predicted, on=cells, how="left")
+        .select((pl.col("actual") - pl.col("predicted")).abs().mean())
+        .item()
+    )
+    assert_allclose(scorer(cl, X_test, y_test), -expected)
+    # The first diagonal of the test set compares against training cells, so the
+    # error of its increment is the error of its cumulative value.
+    first = frame.filter(pl.col("origin") + pl.col("dev") == 10)
+    is_first = (X_test["origin"] + X_test["dev"] == 10).to_numpy()
+    assert_allclose(
+        scorer(cl, X_test.filter(is_first), y_test.filter(is_first)),
+        -(first["actual"] - first["predicted"]).abs().mean(),
+    )
+    # Cells beyond the end of development are refused, as in `predict`.
+    beyond = pl.DataFrame({"lob": ["motor"], "origin": [3], "dev": [11]})
+    with pytest.raises(ValueError, match="cells that the estimator cannot predict"):
+        scorer(cl, beyond, [1.0])
+    # The second diagonal alone lacks the actual values of the first.
+    with pytest.raises(ValueError, match="previous cell is neither in X nor in the"):
+        scorer(cl, X_test.filter(~is_first), y_test.filter(~is_first))
+
+
+def test_scorer_incremental_on_training_cells(taylor_ashe):
+    """The first cell of an origin period has no previous cell."""
+    X, y = taylor_ashe
+    cl = ChainLadder().fit(X, y)
+    scorer = make_scorer(mean_absolute_error, scale="incremental")
+    assert scorer(cl, X, y) == 0
+    assert scorer(cl, X.cast(pl.UInt8), y) == 0
+    scorer = make_scorer(lambda y_true, y_pred: y_true.sum(), scale="incremental")
+    assert_allclose(scorer(cl, X, y), -cl.latest_["latest"].sum())
+
+
+@pytest.mark.parametrize(
+    "by", [["origin"], ["lob"], "lob", ["lob", "origin"], ["dev"], []]
+)
+def test_scorer_aggregation(backtest, by):
+    """Errors within an aggregate may offset each other."""
+    cl, X_test, y_test, frame = backtest
+    scorer = make_scorer(mean_absolute_error, by=by, group_by="lob")
+    if by:
+        sums = frame.group_by(by).agg(pl.col("actual", "predicted").sum()).sort(by)
+    else:
+        sums = frame.select(pl.col("actual", "predicted").sum())
+    expected = (sums["actual"] - sums["predicted"]).abs().mean()
+    assert_allclose(scorer(cl, X_test, y_test), -expected)
+    per_cell = make_scorer(mean_absolute_error, group_by="lob")(cl, X_test, y_test)
+    assert scorer(cl, X_test, y_test) != per_cell
+
+
+def test_scorer_aggregation_by_other_column(backtest):
+    cl, X_test, y_test, frame = backtest
+    calendar = pl.col("origin") + pl.col("dev")
+    scorer = make_scorer(mean_absolute_error, by=["lob", "calendar"], group_by="lob")
+    sums = frame.group_by("lob", calendar).agg(pl.col("actual", "predicted").sum())
+    expected = (sums["actual"] - sums["predicted"]).abs().mean()
+    score = scorer(cl, X_test.with_columns(calendar=calendar), y_test)
+    assert_allclose(score, -expected)
+    with pytest.raises(ValueError, match=r"X is missing the columns \['calendar'\]"):
+        scorer(cl, X_test, y_test)
+
+
+def test_scorer_errors(backtest):
+    cl, X_test, y_test, _ = backtest
+    with pytest.raises(TypeError, match="metric must be callable"):
+        make_scorer("neg_mean_absolute_error")
+    with pytest.raises(ValueError, match="cells must be 'all' or 'latest'"):
+        make_scorer(mean_absolute_error, cells="ultimate")
+    with pytest.raises(ValueError, match="scale must be 'cumulative' or 'incremental'"):
+        make_scorer(mean_absolute_error, scale="paid")
+    with pytest.raises(ValueError, match="reserved"):
+        make_scorer(mean_absolute_error, origin="f")
+    # Without the group column, cells cannot be identified.
+    with pytest.raises(ValueError, match="y has 3 elements, but X has"):
+        make_scorer(mean_absolute_error, group_by="lob")(cl, X_test, y_test[:3])
+
+    class OnlyPredict:
+        def predict(self, X):
+            return np.zeros(X.height)
+
+    scorer = make_scorer(mean_absolute_error, group_by="lob", scale="incremental")
+    with pytest.raises(
+        TypeError, match="needs an estimator with the method predict_dev"
+    ):
+        scorer(OnlyPredict(), X_test, y_test)
+    # The cumulative scale only needs `predict`.
+    scorer = make_scorer(mean_absolute_error, group_by="lob")
+    assert_allclose(scorer(OnlyPredict(), X_test, y_test), -y_test.mean())
+
+
+def test_scorer_repr_and_pickle(backtest):
+    cl, X_test, y_test, _ = backtest
+    scorer = make_scorer(
+        mean_absolute_error, cells="latest", by=["lob"], group_by="lob"
+    )
+    assert repr(scorer) == (
+        "make_scorer(mean_absolute_error, cells='latest', scale='cumulative', "
+        "by=['lob'], greater_is_better=False)"
+    )
+    restored = pickle.loads(pickle.dumps(scorer))
+    assert restored(cl, X_test, y_test) == scorer(cl, X_test, y_test)
+
+
+# ----------------------------------------------------------------------------
+# Together with scikit-learn
+# ----------------------------------------------------------------------------
+def test_grid_search(taylor_ashe):
+    X, y = taylor_ashe
+    cv = DiagonalSplit(n_splits=3)
+    scorer = make_scorer(mean_absolute_error)
+    grid = {"alpha": [0, 1, 2], "last_n": [None, 4]}
+    search = GridSearchCV(ChainLadder(), grid, cv=cv, scoring=scorer).fit(X, y)
+
+    assert len(search.cv_results_["params"]) == 6
+    assert np.isfinite(search.cv_results_["mean_test_score"]).all()
+    # The scores are those of a loop by hand.
+    for params, mean_score in zip(
+        search.cv_results_["params"], search.cv_results_["mean_test_score"], strict=True
+    ):
+        scores = []
+        for train, test in cv.split(X):
+            cl = ChainLadder(**params).fit(X[train], y[train])
+            scores.append(-mean_absolute_error(y[test], cl.predict(X[test])))
+        assert_allclose(mean_score, np.mean(scores))
+    # The best model is refitted on all data.
+    best = search.best_estimator_
+    assert best.get_params()["alpha"] == search.best_params_["alpha"]
+    assert best.cells_.height == X.height
+    assert_allclose(search.predict(X), y)
+    assert search.best_estimator_.predict_ultimate().height == 10
+
+
+def test_grid_search_nested_parameters_and_groups(two_lobs):
+    X, y = two_lobs
+    search = GridSearchCV(
+        ChainLadder(group_by="lob", smoother=WhittakerHenderson()),
+        {
+            "smoother__lamb": [0.01, 1.0, 100.0, "reml"],
+            "smoother__start_dev": [None, 4],
+        },
+        cv=DiagonalSplit(n_splits=2, group_by="lob"),
+        scoring={
+            "cell": make_scorer(mean_absolute_percentage_error, group_by="lob"),
+            "total": make_scorer(mean_absolute_error, by=["lob"], group_by="lob"),
+        },
+        refit="cell",
+        return_train_score=True,
+    ).fit(X, y)
+    results = search.cv_results_
+    assert len(results["params"]) == 8
+    assert np.isfinite(results["mean_test_cell"]).all()
+    assert np.isfinite(results["mean_test_total"]).all()
+    assert len(set(results["mean_test_cell"])) > 1
+    # Training cells are returned as observed, so the training score is perfect.
+    assert_allclose(results["mean_train_cell"], 0, atol=1e-15)
+    assert search.best_estimator_.smoother.lamb == search.best_params_["smoother__lamb"]
+
+
+def test_grid_search_with_smoother_as_parameter(taylor_ashe):
+    grid = {"smoother": [None, WhittakerHenderson(lamb=1.0), WhittakerHenderson()]}
+    search = GridSearchCV(
+        ChainLadder(),
+        grid,
+        cv=DiagonalSplit(n_splits=2),
+        scoring=make_scorer(mean_squared_error),
+    ).fit(*taylor_ashe)
+    assert np.isfinite(search.cv_results_["mean_test_score"]).all()
+
+
+@pytest.mark.parametrize("routing", [False, True])
+def test_sample_weight_in_grid_search(taylor_ashe, routing):
+    """Weights describe the links for the estimation, they go to `fit` only."""
+    X, y = taylor_ashe
+    excluded = (X["origin"] == 2) & (X["dev"] == 2)
+    weight = X.select(w=pl.when(excluded).then(0.0).otherwise(1.0))["w"]
+    cv = DiagonalSplit(n_splits=2)
+    search = GridSearchCV(
+        ChainLadder(),
+        {"alpha": [0, 1]},
+        cv=cv,
+        scoring=make_scorer(mean_absolute_error),
+    )
+    if routing:
+        # The explicit way of scikit-learn to say where the weights go.
+        with sklearn.config_context(enable_metadata_routing=True):
+            search.estimator.set_fit_request(sample_weight=True)
+            search.fit(X, y, sample_weight=weight)
+    else:
+        # Without it, scikit-learn warns that the weights are not used in scoring.
+        with pytest.warns(UserWarning, match="does not support sample_weight"):
+            search.fit(X, y, sample_weight=weight)
+
+    links = search.best_estimator_.links_
+    without_weight = links.filter(pl.col("weight") == 0)
+    assert without_weight.select("origin", "dev").rows() == [(2, 2)]
+    # The weights are sliced along with the cells in every split.
+    train, test = next(iter(cv.split(X)))
+    scores = search.cv_results_["split0_test_score"]
+    for alpha, score in zip([0, 1], scores, strict=True):
+        cl = ChainLadder(alpha=alpha)
+        cl.fit(X[train], y[train], sample_weight=weight[train])
+        assert_allclose(score, -mean_absolute_error(y[test], cl.predict(X[test])))
+        cl.fit(X[train], y[train])
+        assert score != -mean_absolute_error(y[test], cl.predict(X[test]))
+
+
+def test_cross_val_score_and_cross_validate(taylor_ashe):
+    X, y = taylor_ashe
+    cv = DiagonalSplit(n_splits=3)
+    scorer = make_scorer(mean_absolute_error, by=[])
+    scores = cross_val_score(ChainLadder(), X, y, cv=cv, scoring=scorer)
+    assert scores.shape == (3,)
+    assert (scores < 0).all()
+    results = cross_validate(
+        ChainLadder(), X, y, cv=cv, scoring=scorer, return_estimator=True
+    )
+    assert_allclose(results["test_score"], scores)
+    assert [est.cells_.height for est in results["estimator"]] == [28, 36, 45]
+    # The default scorer of a regressor works as well: R^2 of the cumulative claims.
+    scores = cross_val_score(ChainLadder(), X, y, cv=cv)
+    assert ((scores > 0.9) & (scores < 1)).all()

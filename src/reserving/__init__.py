@@ -3,6 +3,7 @@
 from reserving import datasets
 from reserving.__about__ import __version__
 from reserving._chainladder import ChainLadder
+from reserving._model_selection import DiagonalSplit, make_scorer
 from reserving._smoothing import ExponentialDecay, WhittakerHenderson
 from reserving._tail import Tail
 from reserving._triangle import (
@@ -16,12 +17,14 @@ from reserving._validation import validate_triangle
 
 __all__ = [
     "ChainLadder",
+    "DiagonalSplit",
     "ExponentialDecay",
     "Tail",
     "WhittakerHenderson",
     "__version__",
     "datasets",
     "link_ratios",
+    "make_scorer",
     "to_cumulative",
     "to_incremental",
     "to_long",
