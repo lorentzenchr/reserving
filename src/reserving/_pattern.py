@@ -10,33 +10,31 @@ from __future__ import annotations
 
 from numbers import Real
 
+import numpy as np
 import polars as pl
 
 from reserving._keys import Keys
 from reserving._tail import Tail
-from reserving._utils import aggregate, describe_rows, join, partition
+from reserving._utils import aggregate, describe_rows, group_slices, join
 
 
 def apply_smoother(factors: pl.DataFrame, smoother, keys: Keys) -> pl.DataFrame:
     """Smooth the estimated factors of every group separately."""
-    smoothed_parts = []
-    for group, part in partition(factors, keys.groups):
-        part = part.sort(keys.dev)
+    factors = factors.sort(keys.lag)
+    dev = factors[keys.dev].to_numpy()
+    f_raw = factors["f_raw"].to_numpy()
+    volume = factors["volume"].to_numpy()
+    smoothed = np.full(factors.height, np.nan)
+    for group, rows in group_slices(factors, keys.groups):
         try:
-            smoothed = smoother.smooth(
-                part[keys.dev].to_numpy(),
-                part["f_raw"].to_numpy(),
-                part["volume"].to_numpy(),
-            )
+            smoothed[rows] = smoother.smooth(dev[rows], f_raw[rows], volume[rows])
         except ValueError as exc:
             where = f" for group {group}" if group else ""
             msg = f"Smoothing the development factors failed{where}: {exc}"
             raise ValueError(msg) from exc
-        f_smooth = pl.Series("f_smooth", smoothed, dtype=pl.Float64).fill_nan(None)
-        smoothed_parts.append(part.with_columns(f_smooth))
-    if not smoothed_parts:
-        return factors
-    return pl.concat(smoothed_parts).with_columns(
+    return factors.with_columns(
+        f_smooth=pl.Series(smoothed, dtype=pl.Float64).fill_nan(None)
+    ).with_columns(
         f=pl.coalesce("f_smooth", "f_raw"),
         source=pl.when(pl.col("f_smooth").is_not_null())
         .then(pl.lit("smoothed"))
@@ -178,13 +176,13 @@ def _estimate_tail(
     ends: pl.DataFrame, factors: pl.DataFrame, tail: Tail, keys: Keys
 ) -> pl.DataFrame:
     """Add the column `f` with the tail factor estimated by a curve per group."""
+    factors = factors.sort(keys.lag)
+    dev = factors[keys.dev].to_numpy()
+    f = factors["f"].to_numpy()
     estimates = []
-    for group, part in partition(factors, keys.groups):
-        part = part.sort(keys.dev)
+    for group, rows in group_slices(factors, keys.groups):
         try:
-            value = tail.factor.tail_factor(
-                part[keys.dev].to_numpy(), part["f"].to_numpy()
-            )
+            value = tail.factor.tail_factor(dev[rows], f[rows])
         except ValueError as exc:
             where = f" for group {group}" if group else ""
             msg = f"Estimating the tail factor failed{where}: {exc}"

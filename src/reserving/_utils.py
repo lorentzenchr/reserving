@@ -35,19 +35,31 @@ def join(
     return left.join(right, how="cross", maintain_order="left")
 
 
-def partition(
+def group_slices(
     df: pl.DataFrame, by: Sequence[str]
-) -> list[tuple[dict[str, Any], pl.DataFrame]]:
-    """Split `df` into one part per combination of `by`.
+) -> list[tuple[dict[str, Any], slice]]:
+    """Row ranges of the groups of a frame that is sorted by `by`.
 
-    Returns pairs of the key of a part, as mapping from column to value, and the
-    part itself, in order of first appearance. If `by` is empty, the result is
-    the single pair of an empty key and `df`.
+    Returns pairs of the key of a group, as mapping from column to value, and
+    the slice of its rows. If `by` is empty, the result is the single pair of
+    an empty key and all rows. Slices of numpy arrays avoid the overhead of
+    one polars query per group.
     """
     if not by:
-        return [({}, df)]
-    parts = df.partition_by(list(by), maintain_order=True)
-    return [(part.select(list(by)).row(0, named=True), part) for part in parts]
+        return [({}, slice(0, df.height))]
+    runs = (
+        df.select(list(by))
+        .with_row_index("_start")
+        .group_by(list(by), maintain_order=True)
+        .agg(pl.col("_start").first(), pl.len().alias("_len"))
+    )
+    return [
+        (
+            {name: row[name] for name in by},
+            slice(row["_start"], row["_start"] + row["_len"]),
+        )
+        for row in runs.iter_rows(named=True)
+    ]
 
 
 def to_int(value: object) -> int:
