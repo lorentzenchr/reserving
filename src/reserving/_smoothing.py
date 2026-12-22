@@ -1,0 +1,292 @@
+"""Smoothers of development factors."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from numbers import Integral, Real
+
+import numpy as np
+from scipy.signal import whittaker_henderson
+from sklearn.base import BaseEstimator
+
+
+class BaseSmoother(BaseEstimator, ABC):
+    """Base class of all smoothers of development factors.
+
+    A smoother is a parameter object of an estimator such as `ChainLadder`. It
+    holds no fitted state. Subclasses implement `_smooth` and store the
+    parameter `start_dev`.
+    """
+
+    start_dev: int | None
+
+    def smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
+        """Smooth the development factors of one triangle.
+
+        Parameters
+        ----------
+        dev : ndarray of shape (n_lags,)
+            Development lags in increasing order.
+        f : ndarray of shape (n_lags,)
+            Estimated development factors. NaN marks a lag without factor.
+        volume : ndarray of shape (n_lags,)
+            Volume of every lag, i.e. the sum of weight * exposure^alpha over
+            its links.
+
+        Returns
+        -------
+        ndarray of shape (n_lags,)
+            Smoothed factors. NaN where a factor is not smoothed, i.e. before
+            `start_dev` and where `f` is NaN.
+        """
+        self._check_params()
+        dev = np.asarray(dev)
+        f = np.asarray(f, dtype=np.float64)
+        volume = np.asarray(volume, dtype=np.float64)
+        smoothed = np.full(f.shape, np.nan)
+        selected = np.isfinite(f)
+        if self.start_dev is not None:
+            selected &= dev >= self.start_dev
+        if not selected.any():
+            return smoothed
+        # Smoothers need equidistant lags, so the whole range from the first to
+        # the last selected lag is passed on, including lags without factor.
+        first, last = np.flatnonzero(selected)[[0, -1]]
+        part = slice(first, last + 1)
+        if np.any(np.diff(dev[part]) != 1):
+            msg = "Smoothing needs consecutive development lags."
+            raise ValueError(msg)
+        result = self._smooth(dev[part], f[part], volume[part])
+        smoothed[part] = np.where(np.isfinite(f[part]), result, np.nan)
+        return smoothed
+
+    @abstractmethod
+    def _smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
+        """Smooth the factors of a range of consecutive lags.
+
+        `f` may contain NaN for lags without factor. The return value at these
+        positions is ignored.
+        """
+
+    def _check_params(self) -> None:
+        if self.start_dev is not None and not isinstance(self.start_dev, Integral):
+            msg = f"start_dev must be an integer or None, got {self.start_dev!r}."
+            raise TypeError(msg)
+
+
+class WhittakerHenderson(BaseSmoother):
+    r"""Whittaker-Henderson smoothing of development factors.
+
+    Whittaker-Henderson smoothing is a non-parametric, penalised smoother. It
+    trades off the fit to the estimated factors against the roughness of the
+    smoothed factors and assumes no functional form. It therefore also handles
+    patterns that are not monotone, e.g. factors that drop below 1 and rise
+    again. This class wraps :func:`scipy.signal.whittaker_henderson`.
+
+    Parameters
+    ----------
+    lamb : float or "reml", default="reml"
+        Penalty strength. A larger value gives smoother factors, zero returns
+        the estimated factors. The default ``"reml"`` chooses the value per
+        triangle by restricted maximum likelihood. A number is relative to a
+        mean weight of 1, see the Notes.
+    order : int, default=2
+        Order of the difference penalty. With 2, curvature is penalised and the
+        factors approach a straight line as `lamb` grows.
+    weights : {"volume", None}, default="volume"
+        Weights of the factors in the fit.
+
+        - ``"volume"``: the volume of every lag, i.e. the column `volume` of
+          `factors_`. Factors that are estimated from more volume are followed
+          more closely. The smoothed factors preserve the volume-weighted sum
+          of the estimated factors.
+        - ``None``: every lag has the same weight.
+    start_dev : int or None, default=None
+        First development lag to smooth. Factors of earlier lags are left as
+        estimated. None smooths all lags.
+
+    Notes
+    -----
+    The smoothed factors :math:`x_j` minimise
+
+    .. math::
+
+        \sum_j w_j (f_j - x_j)^2 + \lambda \sum_j (\Delta^p x_j)^2
+
+    with the penalty strength :math:`\lambda` = `lamb`, the weights
+    :math:`w_j` and the difference operator :math:`\Delta^p` of order
+    :math:`p` = `order`.
+
+    Only the ratio of :math:`\lambda` and the weights matters. The weights are
+    therefore scaled to a mean of 1 before smoothing. This way, a value of
+    `lamb` has the same effect for a small and for a large portfolio, and a
+    similar meaning with and without volume weights. It also avoids numerical
+    problems with volumes of many digits.
+
+    Examples
+    --------
+    >>> import reserving as rs
+    >>> from reserving.datasets import load_taylor_ashe
+    >>> df = load_taylor_ashe()
+    >>> cl = rs.ChainLadder(smoother=rs.WhittakerHenderson(lamb=1, start_dev=4))
+    >>> cl = cl.fit(df.select("origin", "dev"), df["claims"])
+    >>> cl.factors_.select("dev", "f_raw", "f_smooth", "source").tail(3)
+    shape: (3, 4)
+    ┌─────┬──────────┬──────────┬──────────┐
+    │ dev ┆ f_raw    ┆ f_smooth ┆ source   │
+    │ --- ┆ ---      ┆ ---      ┆ ---      │
+    │ i64 ┆ f64      ┆ f64      ┆ str      │
+    ╞═════╪══════════╪══════════╪══════════╡
+    │ 8   ┆ 1.053874 ┆ 1.053755 ┆ smoothed │
+    │ 9   ┆ 1.076555 ┆ 1.045335 ┆ smoothed │
+    │ 10  ┆ 1.017725 ┆ 1.0326   ┆ smoothed │
+    └─────┴──────────┴──────────┴──────────┘
+    """
+
+    def __init__(self, lamb="reml", *, order=2, weights="volume", start_dev=None):
+        self.lamb = lamb
+        self.order = order
+        self.weights = weights
+        self.start_dev = start_dev
+
+    def _check_params(self) -> None:
+        super()._check_params()
+        if isinstance(self.lamb, str):
+            if self.lamb != "reml":
+                msg = (
+                    f"lamb must be a non-negative number or 'reml', got {self.lamb!r}."
+                )
+                raise ValueError(msg)
+        elif not isinstance(self.lamb, Real) or not float(self.lamb) >= 0:
+            msg = f"lamb must be a non-negative number or 'reml', got {self.lamb!r}."
+            raise ValueError(msg)
+        if not isinstance(self.order, Integral) or self.order < 1:
+            msg = f"order must be a positive integer, got {self.order!r}."
+            raise ValueError(msg)
+        if self.weights is not None and self.weights != "volume":
+            msg = f"weights must be 'volume' or None, got {self.weights!r}."
+            raise ValueError(msg)
+
+    def _smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
+        has_factor = np.isfinite(f)
+        if has_factor.sum() <= self.order:
+            msg = (
+                f"Whittaker-Henderson smoothing of order {self.order} needs more "
+                f"than {self.order} development factors, got {has_factor.sum()}."
+            )
+            raise ValueError(msg)
+        weights = volume if self.weights == "volume" else np.ones_like(f)
+        # A weight of zero lets the smoother bridge a lag without factor.
+        weights = np.where(has_factor & np.isfinite(weights), weights, 0.0)
+        if not weights.sum() > 0:
+            msg = "Whittaker-Henderson smoothing needs a positive volume."
+            raise ValueError(msg)
+        # Scale to a mean weight of 1, see the Notes of the class.
+        weights = weights * (has_factor.sum() / weights.sum())
+        signal = np.where(has_factor, f, 0.0)
+        result = whittaker_henderson(
+            signal, lamb=self.lamb, order=self.order, weights=weights
+        )
+        return result.x
+
+
+class ExponentialDecay(BaseSmoother):
+    r"""Exponential decay curve for development factors.
+
+    The curve assumes that the development factors approach 1 exponentially,
+
+    .. math::
+
+        f_j = 1 + \exp(a + b \cdot j) \quad \text{with} \quad b < 0,
+
+    for the development lag :math:`j`. The parameters are estimated by ordinary
+    least squares of :math:`\log(f_j - 1)` on :math:`j`. Only factors greater
+    than 1 can be used for that.
+
+    The curve can be used in two ways:
+
+    - As `smoother`, it replaces the estimated factors by the curve.
+    - As `factor` of a :class:`Tail`, it extrapolates beyond the last
+      development lag and gives a tail factor.
+
+    Parameters
+    ----------
+    start_dev : int or None, default=None
+        First development lag used for the fit, and first lag to smooth. The
+        first factors often do not follow the decay of the later ones. None
+        uses all lags.
+
+    Examples
+    --------
+    >>> import reserving as rs
+    >>> from reserving.datasets import load_taylor_ashe
+    >>> df = load_taylor_ashe()
+    >>> cl = rs.ChainLadder(tail=rs.Tail(rs.ExponentialDecay(start_dev=4)))
+    >>> cl = cl.fit(df.select("origin", "dev"), df["claims"])
+    >>> cl.factors_.select("dev", "f", "source").tail(2)
+    shape: (2, 3)
+    ┌─────┬──────────┬───────────┐
+    │ dev ┆ f        ┆ source    │
+    │ --- ┆ ---      ┆ ---       │
+    │ i64 ┆ f64      ┆ str       │
+    ╞═════╪══════════╪═══════════╡
+    │ 10  ┆ 1.017725 ┆ estimated │
+    │ 11  ┆ 1.047458 ┆ tail      │
+    └─────┴──────────┴───────────┘
+    """
+
+    def __init__(self, *, start_dev=None):
+        self.start_dev = start_dev
+
+    def _fit(self, dev: np.ndarray, f: np.ndarray) -> tuple[float, float]:
+        """Return intercept a and slope b of log(f - 1) = a + b * dev."""
+        usable = np.isfinite(f) & (f > 1)
+        if usable.sum() < 2:
+            msg = (
+                "The exponential decay curve needs at least 2 development factors "
+                f"greater than 1, got {usable.sum()}."
+            )
+            raise ValueError(msg)
+        slope, intercept = np.polyfit(dev[usable], np.log(f[usable] - 1.0), deg=1)
+        return float(intercept), float(slope)
+
+    def _smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
+        intercept, slope = self._fit(dev, f)
+        return 1.0 + np.exp(intercept + slope * dev)
+
+    def tail_factor(self, dev: np.ndarray, f: np.ndarray) -> float:
+        """Product of the extrapolated factors beyond the last development lag.
+
+        Parameters
+        ----------
+        dev : ndarray of shape (n_lags,)
+            Development lags in increasing order.
+        f : ndarray of shape (n_lags,)
+            Development factors. NaN marks a lag without factor.
+
+        Returns
+        -------
+        float
+            The tail factor.
+        """
+        self._check_params()
+        dev = np.asarray(dev)
+        f = np.asarray(f, dtype=np.float64)
+        selected = np.isfinite(f)
+        if self.start_dev is not None:
+            selected &= dev >= self.start_dev
+        intercept, slope = self._fit(dev[selected], f[selected])
+        if not slope < 0:
+            msg = (
+                "The development factors do not decay towards 1 (estimated slope "
+                f"{slope:.4g} >= 0), so the tail factor is not finite. Consider "
+                "another start_dev."
+            )
+            raise ValueError(msg)
+        # log(f_j - 1) decreases linearly, so the terms beyond this many lags are
+        # below the floating point resolution of the product.
+        first = int(dev[-1]) + 1
+        negligible = np.log(np.finfo(np.float64).eps) - 5.0
+        n_terms = int(np.ceil((negligible - (intercept + slope * first)) / slope))
+        lags = first + np.arange(max(n_terms, 1))
+        return float(np.exp(np.sum(np.log1p(np.exp(intercept + slope * lags)))))

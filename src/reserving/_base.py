@@ -1,0 +1,327 @@
+"""Base class of the estimators that develop claims over development lags."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from numbers import Integral
+
+import numpy as np
+import polars as pl
+from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.utils.validation import check_is_fitted
+
+from reserving._factors import calendar_position
+from reserving._keys import Keys, make_keys
+from reserving._projection import Projection
+from reserving._utils import aggregate, describe_rows, join, to_int
+from reserving._validation import as_float_series, check_cells, check_key_columns
+
+
+class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
+    """Base class of estimators that predict cells of a triangle.
+
+    A row of `X` is one cell, identified by the key columns. The fitted
+    estimator stores the training cells and predicts the cumulative value of
+    any cell of an origin period it has seen:
+
+    - the observed value for a training cell,
+    - the projection from the latest observed cell for a later cell.
+
+    This class implements the input validation, the storage of the training
+    cells and all `predict` methods. Subclasses implement `fit` and `_project`
+    and have the parameters `origin`, `dev`, `group_by` and `origin_length`.
+
+    Attributes set by `_store_cells` in `fit`:
+
+    - `cells_`: the training cells with the key columns and `value`,
+    - `latest_`: the latest observed cell per origin period with the columns
+      `latest_dev` and `latest`.
+    """
+
+    origin: str
+    dev: str
+    group_by: str | list[str] | None
+    origin_length: int
+
+    # ------------------------------------------------------------------
+    # To be implemented by subclasses
+    # ------------------------------------------------------------------
+    @abstractmethod
+    def _project(self, *, return_std: bool) -> Projection:
+        """Project the latest observed cells to the end of development."""
+
+    # ------------------------------------------------------------------
+    # Helpers for fit
+    # ------------------------------------------------------------------
+    def _keys(self) -> Keys:
+        return make_keys(self.origin, self.dev, self.group_by)
+
+    def _check_origin_length(self) -> None:
+        if not isinstance(self.origin_length, Integral) or self.origin_length < 1:
+            msg = (
+                f"origin_length must be a positive integer, got {self.origin_length!r}."
+            )
+            raise ValueError(msg)
+
+    def _check_input(self, X, y, sample_weight) -> pl.DataFrame:
+        """Validate the training data and return it as a frame of cells.
+
+        Returns
+        -------
+        polars.DataFrame
+            The key columns, `value` (y) and `weight` (sample_weight or 1),
+            sorted by the key columns.
+        """
+        keys = self._keys()
+        check_key_columns(X, keys)
+        if X.height == 0:
+            msg = "X has no rows."
+            raise ValueError(msg)
+        check_cells(X, keys)
+        value = as_float_series(y, name="y", length=X.height)
+        if sample_weight is None:
+            weight = pl.Series("weight", np.ones(X.height))
+        else:
+            weight = as_float_series(
+                sample_weight, name="sample_weight", length=X.height
+            )
+            if (weight < 0).any():
+                msg = "sample_weight must not be negative."
+                raise ValueError(msg)
+        return (
+            X.select(keys.cell).with_columns(value=value, weight=weight).sort(keys.cell)
+        )
+
+    def _store_cells(self, cells: pl.DataFrame) -> None:
+        """Store the training cells and the latest cell of every origin period."""
+        keys = self._keys()
+        self.cells_ = cells.select(*keys.cell, "value")
+        self.latest_ = (
+            self.cells_.sort(keys.cell)
+            .group_by(keys.series, maintain_order=True)
+            .agg(latest_dev=pl.col(keys.dev).last(), latest=pl.col("value").last())
+        )
+
+    def _calendar(self) -> pl.Expr:
+        """Calendar position of a cell, zero-based at the first lag."""
+        keys = self._keys()
+        first_dev = to_int(self.cells_[keys.dev].min())
+        return calendar_position(keys, self.origin_length) - first_dev
+
+    # ------------------------------------------------------------------
+    # Prediction
+    # ------------------------------------------------------------------
+    def predict(self, X, *, return_std=False):
+        """Predict the cumulative claims of cells.
+
+        One value is returned for every row of `X`:
+
+        - the observed value for a cell of the training data,
+        - the projection from the latest observed cell for a later cell of an
+          origin period of the training data.
+
+        Parameters
+        ----------
+        X : polars.DataFrame
+            Cells to predict, with the same key columns as in `fit`.
+        return_std : bool, default=False
+            Whether to return the standard error of the prediction as well. It
+            is zero for cells of the training data.
+
+        Returns
+        -------
+        y_pred : ndarray of shape (n_rows,)
+            Cumulative claims.
+        y_std : ndarray of shape (n_rows,)
+            Standard error of prediction. Only returned if `return_std` is True.
+
+        Raises
+        ------
+        ValueError
+            If a cell cannot be predicted: its origin period is not in the
+            training data, or it lies before the first observed lag of its
+            origin period, or beyond the end of development.
+        """
+        check_is_fitted(self)
+        keys = self._keys()
+        check_key_columns(X, keys)
+        schema = self.cells_.schema
+        try:
+            query = X.select(pl.col(c).cast(schema[c]) for c in keys.cell)
+        except pl.exceptions.PolarsError as exc:
+            msg = (
+                "The key columns of X cannot be converted to the types of the "
+                f"training data, {dict(self.cells_.select(keys.cell).schema)}."
+            )
+            raise TypeError(msg) from exc
+
+        unknown = query.join(self.latest_, on=keys.series, how="anti")
+        if unknown.height > 0:
+            unknown = unknown.select(keys.series).unique().sort(keys.series)
+            msg = (
+                "X contains origin periods that are not in the training data. "
+                "They cannot be predicted, because there is no observed cell to "
+                f"start from:{describe_rows(unknown)}"
+            )
+            raise ValueError(msg)
+
+        projection = self._project(return_std=return_std).cells
+        result = join(query, self.cells_, on=keys.cell)
+        result = join(result, projection, on=keys.cell).with_columns(
+            cumulative=pl.coalesce("value", "cumulative")
+        )
+        missing = result.filter(pl.col("cumulative").is_null())
+        if missing.height > 0:
+            missing = missing.select(keys.cell).unique().sort(keys.cell)
+            msg = (
+                "X contains cells that are neither in the training data nor "
+                "between the latest observed cell and the end of development of "
+                f"their origin period:{describe_rows(missing)}"
+            )
+            raise ValueError(msg)
+        y_pred = result["cumulative"].to_numpy()
+        if not return_std:
+            return y_pred
+        return y_pred, result["std"].fill_null(0.0).to_numpy()
+
+    def predict_development(self, *, return_std=False) -> pl.DataFrame:
+        """Predict every cell of every origin period up to the end of development.
+
+        This completes the triangle: the result contains the observed cells and
+        all future cells.
+
+        Parameters
+        ----------
+        return_std : bool, default=False
+            Whether to add the standard error of the cumulative claims.
+
+        Returns
+        -------
+        polars.DataFrame
+            One row per cell, sorted by the key columns, with the columns
+
+            - the key columns,
+            - `calendar`: calendar position of the cell in development periods.
+              All cells of one diagonal have the same position, and the first
+              development lag of origin period 0 has position 0.
+            - `observed`: whether the cell is in the training data,
+            - `cumulative`: cumulative claims, observed or predicted,
+            - `incremental`: change of `cumulative` since the previous lag. For
+              the first lag of an origin period, it equals `cumulative`.
+            - `std`: standard error of `cumulative`, zero for observed cells.
+              Only if `return_std` is True.
+        """
+        check_is_fitted(self)
+        keys = self._keys()
+        projection = self._project(return_std=return_std).cells
+        observed = self.cells_.select(*keys.cell, cumulative="value").with_columns(
+            observed=pl.lit(value=True)
+        )
+        if return_std:
+            observed = observed.with_columns(std=pl.lit(0.0))
+        future = projection.with_columns(observed=pl.lit(value=False))
+        previous = pl.col("cumulative").shift(1).over(keys.series)
+        columns = [*keys.cell, "calendar", "observed", "cumulative", "incremental"]
+        if return_std:
+            columns.append("std")
+        return (
+            pl.concat([observed, future.select(observed.columns)])
+            .sort(keys.cell)
+            .with_columns(
+                calendar=self._calendar(),
+                incremental=pl.col("cumulative") - previous.fill_null(0.0),
+            )
+            .select(columns)
+        )
+
+    def predict_ultimate(self, *, total=False, return_std=False) -> pl.DataFrame:
+        """Predict ultimate claims and reserves.
+
+        The ultimate of an origin period is its cumulative value at the end of
+        development, including a tail factor if there is one. The reserve is
+        the ultimate minus the latest observed value.
+
+        Parameters
+        ----------
+        total : bool, default=False
+            If False, return one row per origin period. If True, return the
+            total over all origin periods, as one row per group.
+        return_std : bool, default=False
+            Whether to add the standard error of prediction. It is the same for
+            the ultimate and for the reserve. The standard error of a total is
+            not the sum of the standard errors of the origin periods, because
+            they share the same estimated factors.
+
+        Returns
+        -------
+        polars.DataFrame
+            Sorted by the key columns, with the columns
+
+            - the group columns and, unless `total`, the origin column,
+            - `latest_dev`: latest observed development lag, unless `total`,
+            - `latest`: latest observed cumulative claims,
+            - `ultimate`: predicted ultimate claims,
+            - `reserve`: `ultimate` minus `latest`,
+            - `std`: standard error of prediction, only if `return_std` is True.
+        """
+        check_is_fitted(self)
+        keys = self._keys()
+        projection = self._project(return_std=return_std)
+        last_cells = (
+            projection.cells.sort(keys.cell)
+            .group_by(keys.series, maintain_order=True)
+            .agg(pl.all().exclude(keys.dev).last())
+        )
+        per_origin = (
+            join(self.latest_, last_cells, on=keys.series)
+            .with_columns(ultimate=pl.coalesce("cumulative", "latest"))
+            .with_columns(reserve=pl.col("ultimate") - pl.col("latest"))
+            .sort(keys.series)
+        )
+        if not total:
+            columns = [*keys.series, "latest_dev", "latest", "ultimate", "reserve"]
+            if return_std:
+                per_origin = per_origin.with_columns(pl.col("std").fill_null(0.0))
+                columns.append("std")
+            return per_origin.select(columns)
+
+        totals = aggregate(
+            per_origin,
+            keys.groups,
+            pl.col("latest").sum(),
+            pl.col("ultimate").sum(),
+            pl.col("reserve").sum(),
+        )
+        if return_std:
+            assert projection.totals is not None
+            totals = join(totals, projection.totals, on=keys.groups)
+        return totals
+
+    def predict_cashflow(self) -> pl.DataFrame:
+        """Predict the future claims payments per calendar period.
+
+        The cash flow of a calendar period is the sum of the predicted
+        increments of all cells on that diagonal.
+
+        Returns
+        -------
+        polars.DataFrame
+            One row per group and future calendar period, sorted, with the
+            columns
+
+            - the group columns,
+            - `calendar`: calendar position in development periods, as in
+              `predict_development`,
+            - `incremental`: predicted increment of the cumulative claims.
+
+        Notes
+        -----
+        A tail factor is one development step. Its increment is therefore
+        assigned to the calendar period after the last development lag,
+        although in reality it is spread over a longer time.
+        """
+        check_is_fitted(self)
+        keys = self._keys()
+        future = self.predict_development().filter(~pl.col("observed"))
+        by = [*keys.groups, "calendar"]
+        return future.group_by(by).agg(pl.col("incremental").sum()).sort(by)

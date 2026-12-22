@@ -1,0 +1,861 @@
+import pickle
+
+import numpy as np
+import polars as pl
+import pytest
+from numpy.testing import assert_allclose
+from polars.testing import assert_frame_equal
+from sklearn.base import clone
+from sklearn.exceptions import NotFittedError
+
+from reserving import (
+    ChainLadder,
+    ExponentialDecay,
+    Tail,
+    WhittakerHenderson,
+    link_ratios,
+)
+from reserving.datasets import load_mortgage, load_taylor_ashe
+
+from ._helpers import manual_fit, random_triangle, stack, to_array
+
+RTOL = 1e-12
+
+
+def xy(df):
+    return df.drop("claims"), df["claims"]
+
+
+@pytest.fixture
+def triangle():
+    return random_triangle(np.random.default_rng(0), 7)
+
+
+@pytest.fixture
+def two_lobs():
+    """Two triangles of different size and scale as groups of one frame."""
+    motor = load_taylor_ashe()
+    mortgage = load_mortgage().with_columns(pl.col("origin") + 2000)
+    return stack(motor=motor, mortgage=mortgage)
+
+
+# ----------------------------------------------------------------------------
+# Estimation of the factors
+# ----------------------------------------------------------------------------
+@pytest.mark.parametrize("alpha", [0, 0.5, 1, 1.0, 2, 3.5, -1])
+def test_factors_are_weighted_averages_of_link_ratios(triangle, alpha):
+    cl = ChainLadder(alpha=alpha).fit(*xy(triangle))
+    expected = manual_fit(to_array(triangle), alpha)
+    factors = cl.factors_
+    assert factors["dev"].to_list() == list(range(2, 8))
+    assert factors["n_links"].to_list() == expected["n_links"]
+    assert_allclose(factors["volume"], expected["volume"], rtol=RTOL)
+    assert_allclose(factors["f"], expected["f"], rtol=RTOL)
+    assert_allclose(factors["f_raw"], expected["f"], rtol=RTOL)
+    # The last lag has a single link, its sigma is extrapolated.
+    assert_allclose(factors["sigma"][:-1], expected["sigma"][:-1], rtol=1e-9)
+    assert_allclose(
+        factors["se"], factors["sigma"] / factors["volume"].sqrt(), rtol=RTOL
+    )
+    assert factors["f_smooth"].null_count() == factors.height
+    assert factors["source"].unique().to_list() == ["estimated"]
+
+
+def test_alpha_special_cases(triangle):
+    """alpha = 0 is the simple average, alpha = 2 is least squares."""
+    array = to_array(triangle)
+    for k in range(array.shape[1] - 1):
+        used = np.isfinite(array[:, k + 1])
+        c0, c1 = array[used, k], array[used, k + 1]
+        dev = k + 2
+        simple = ChainLadder(alpha=0).fit(*xy(triangle)).factors_.row(k, named=True)
+        assert simple["dev"] == dev
+        assert_allclose(simple["f"], np.mean(c1 / c0), rtol=RTOL)
+        ols = ChainLadder(alpha=2).fit(*xy(triangle)).factors_.row(k, named=True)
+        slope = np.linalg.lstsq(c0[:, None], c1, rcond=None)[0][0]
+        assert_allclose(ols["f"], slope, rtol=RTOL)
+
+
+def test_sigma_extrapolation_over_several_lags():
+    """Mack's rule is applied repeatedly if several lags have a single link."""
+    df = random_triangle(np.random.default_rng(1), 6)
+    # Exclude all links into the last three lags but one each.
+    weight = (
+        df.with_columns(
+            weight=pl.when((pl.col("dev") >= 4) & (pl.col("origin") > 1))
+            .then(0.0)
+            .otherwise(1.0)
+        )
+    )["weight"]
+    cl = ChainLadder().fit(*xy(df), sample_weight=weight)
+    assert cl.factors_["n_links"].to_list() == [5, 4, 1, 1, 1]
+    variance = (cl.factors_["sigma"] ** 2).to_list()
+    for k in (2, 3, 4):
+        expected = min(
+            variance[k - 1] ** 2 / variance[k - 2], variance[k - 2], variance[k - 1]
+        )
+        assert_allclose(variance[k], expected, rtol=RTOL)
+
+
+def test_fitted_attributes(two_lobs):
+    cl = ChainLadder(group_by="lob").fit(*xy(two_lobs))
+    assert cl.factors_.schema == {
+        "lob": pl.String,
+        "dev": pl.Int64,
+        "n_links": pl.Int64,
+        "volume": pl.Float64,
+        "f_raw": pl.Float64,
+        "f_smooth": pl.Float64,
+        "f": pl.Float64,
+        "sigma": pl.Float64,
+        "se": pl.Float64,
+        "source": pl.String,
+    }
+    assert cl.factors_.height == 9 + 8
+    assert cl.factors_.equals(cl.factors_.sort("lob", "dev"))
+
+    assert cl.links_.columns == [
+        *["lob", "origin", "dev"],
+        *["previous", "link_ratio", "weight", "residual"],
+    ]
+    assert cl.links_.height == two_lobs.filter(pl.col("dev") > 1).height
+
+    assert cl.cells_.columns == ["lob", "origin", "dev", "value"]
+    assert_frame_equal(
+        cl.cells_, two_lobs.rename({"claims": "value"}).sort("lob", "origin", "dev")
+    )
+    assert cl.latest_.columns == ["lob", "origin", "latest_dev", "latest"]
+    assert cl.latest_.height == 10 + 9
+    latest = cl.latest_.filter(lob="motor")
+    assert (latest["origin"] + latest["latest_dev"] == 11).all()
+
+
+def test_links_agree_with_helper_function(two_lobs):
+    """The attribute `links_` and `link_ratios` show the same links."""
+    cl = ChainLadder(group_by="lob").fit(*xy(two_lobs))
+    expected = (
+        link_ratios(two_lobs, "claims", group_by="lob")
+        .drop_nulls("previous")
+        .sort("lob", "origin", "dev")
+    )
+    columns = ["lob", "origin", "dev", "previous", "link_ratio"]
+    assert_frame_equal(cl.links_.select(columns), expected.select(columns))
+
+
+def test_residuals_are_standardised(taylor_ashe):
+    cl = ChainLadder().fit(*taylor_ashe)
+    by_lag = (
+        cl.links_.group_by("dev")
+        .agg(sum_of_squares=(pl.col("residual") ** 2).sum(), n=pl.len())
+        .sort("dev")
+    )
+    # sigma^2 is the sum of squared raw residuals divided by n - 1.
+    assert_allclose(by_lag["sum_of_squares"], by_lag["n"] - 1, rtol=1e-9, atol=1e-9)
+    # Volume-weighted residuals sum to zero for alpha = 1.
+    weighted = cl.links_.group_by("dev").agg(
+        (pl.col("residual") * pl.col("previous").sqrt()).sum()
+    )
+    assert_allclose(weighted["residual"], 0, atol=1e-6)
+
+
+# ----------------------------------------------------------------------------
+# Prediction
+# ----------------------------------------------------------------------------
+def test_predict_returns_observed_values_for_training_cells(taylor_ashe):
+    X, y = taylor_ashe
+    cl = ChainLadder().fit(X, y)
+    assert_allclose(cl.predict(X), y, rtol=0)
+    shuffled = X.with_columns(y=y).sample(fraction=1.0, shuffle=True, seed=3)
+    y_pred, y_std = cl.predict(shuffled, return_std=True)
+    assert isinstance(y_pred, np.ndarray)
+    assert isinstance(y_std, np.ndarray)
+    assert_allclose(y_pred, shuffled["y"], rtol=0)
+    assert_allclose(y_std, 0, atol=0)
+    assert cl.score(X, y) == 1.0
+
+
+def test_predict_is_consistent_with_predict_development(two_lobs):
+    cl = ChainLadder(group_by="lob").fit(*xy(two_lobs))
+    development = cl.predict_development(return_std=True)
+    assert development.columns == [
+        *["lob", "origin", "dev", "calendar", "observed"],
+        *["cumulative", "incremental", "std"],
+    ]
+    assert development.equals(development.sort("lob", "origin", "dev"))
+    # Every origin period is developed to the last lag of its group.
+    assert development.filter(lob="motor").height == 10 * 10
+    assert development.filter(lob="mortgage").height == 9 * 9
+    assert development["observed"].sum() == two_lobs.height
+    assert_frame_equal(
+        development.drop("std"), cl.predict_development(), check_exact=True
+    )
+
+    query = development.sample(fraction=1.0, shuffle=True, seed=5)
+    y_pred, y_std = cl.predict(query.select("dev", "lob", "origin"), return_std=True)
+    assert_allclose(y_pred, query["cumulative"], rtol=0)
+    assert_allclose(y_std, query["std"], rtol=0)
+    assert_allclose(cl.predict(query), query["cumulative"], rtol=0)
+
+    future = development.filter(~pl.col("observed"))
+    assert (future["std"] > 0).all()
+    assert (development.filter("observed")["std"] == 0).all()
+
+
+def test_predict_is_the_recursive_one_step_prediction(taylor_ashe):
+    cl = ChainLadder().fit(*taylor_ashe)
+    f = dict(cl.factors_.select("dev", "f").iter_rows())
+    development = cl.predict_development()
+    previous = pl.col("cumulative").shift(1).over("origin", order_by="dev")
+    future = development.with_columns(previous=previous).filter(~pl.col("observed"))
+    expected = [f[dev] * prev for dev, prev in future.select("dev", "previous").rows()]
+    assert_allclose(future["cumulative"], expected, rtol=RTOL)
+
+
+def test_predict_ultimate(two_lobs):
+    cl = ChainLadder(group_by="lob").fit(*xy(two_lobs))
+    result = cl.predict_ultimate(return_std=True)
+    assert result.columns == [
+        *["lob", "origin", "latest_dev", "latest", "ultimate", "reserve", "std"]
+    ]
+    assert result.height == 10 + 9
+    assert result.equals(result.sort("lob", "origin"))
+    assert_frame_equal(result.drop("std"), cl.predict_ultimate(), check_exact=True)
+    assert_allclose(result["reserve"], result["ultimate"] - result["latest"])
+
+    development = cl.predict_development(return_std=True)
+    last = development.filter(pl.col("dev") == pl.col("dev").max().over("lob"))
+    assert_allclose(result["ultimate"], last["cumulative"], rtol=0)
+    assert_allclose(result["std"], last["std"], rtol=0)
+
+    # The oldest origin period of each group is fully developed.
+    oldest = result.filter(pl.col("origin").is_in([1, 2001]))
+    assert oldest["reserve"].to_list() == [0.0, 0.0]
+    assert oldest["std"].to_list() == [0.0, 0.0]
+
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert total.columns == ["lob", "latest", "ultimate", "reserve", "std"]
+    assert total["lob"].to_list() == ["mortgage", "motor"]
+    sums = result.group_by("lob").agg(pl.col("latest", "ultimate", "reserve").sum())
+    assert_frame_equal(total.drop("std"), sums.sort("lob"), rel_tol=RTOL)
+    assert_frame_equal(
+        total.drop("std"), cl.predict_ultimate(total=True), check_exact=True
+    )
+    # Origin periods share the estimated factors and are positively correlated.
+    root_sum_of_squares = result.group_by("lob").agg((pl.col("std") ** 2).sum().sqrt())
+    assert (total["std"] > root_sum_of_squares.sort("lob")["std"]).all()
+    assert (
+        total["std"]
+        < result.group_by("lob").agg(pl.col("std").sum()).sort("lob")["std"]
+    ).all()
+
+
+@pytest.mark.parametrize("tail", [None, Tail(1.03, se=0.01, sigma=20.0)])
+def test_increments_and_cash_flows_add_up(two_lobs, tail):
+    cl = ChainLadder(group_by="lob", tail=tail).fit(*xy(two_lobs))
+    development = cl.predict_development()
+    ultimate = cl.predict_ultimate()
+
+    by_origin = development.group_by("lob", "origin").agg(pl.col("incremental").sum())
+    assert_allclose(
+        by_origin.sort("lob", "origin")["incremental"], ultimate["ultimate"]
+    )
+    future = development.filter(~pl.col("observed"))
+    by_origin = future.group_by("lob", "origin").agg(pl.col("incremental").sum())
+    reserves = ultimate.filter(pl.col("reserve") != 0)
+    assert_allclose(by_origin.sort("lob", "origin")["incremental"], reserves["reserve"])
+
+    cashflow = cl.predict_cashflow()
+    assert cashflow.columns == ["lob", "calendar", "incremental"]
+    assert cashflow.equals(cashflow.sort("lob", "calendar"))
+    total = cl.predict_ultimate(total=True)
+    by_lob = cashflow.group_by("lob").agg(pl.col("incremental").sum()).sort("lob")
+    assert_allclose(by_lob["incremental"], total["reserve"])
+    # Cash flows start in the calendar period after the latest diagonal.
+    n_future = 9 if tail is None else 10
+    motor = cashflow.filter(lob="motor")
+    assert motor["calendar"].to_list() == list(range(11, 11 + n_future))
+
+
+def test_calendar(taylor_ashe):
+    """The first lag of origin period 0 has calendar position 0."""
+    cl = ChainLadder().fit(*taylor_ashe)
+    development = cl.predict_development()
+    expected = development["origin"] + development["dev"] - 1
+    assert development["calendar"].equals(expected.alias("calendar"))
+    # The latest diagonal separates observed and future cells.
+    assert development.filter("observed")["calendar"].max() == 10
+    assert development.filter(~pl.col("observed"))["calendar"].min() == 11
+
+
+def test_predict_errors(taylor_ashe):
+    X, y = taylor_ashe
+    cl = ChainLadder()
+    for method in (cl.predict_development, cl.predict_ultimate, cl.predict_cashflow):
+        with pytest.raises(NotFittedError):
+            method()
+    with pytest.raises(NotFittedError):
+        cl.predict(X)
+
+    cl.fit(X, y)
+    with pytest.raises(ValueError, match="origin periods that are not in the training"):
+        cl.predict(pl.DataFrame({"origin": [3, 11], "dev": [1, 1]}))
+    with pytest.raises(ValueError, match="neither in the training data nor") as excinfo:
+        cl.predict(pl.DataFrame({"origin": [3, 3, 3], "dev": [0, 5, 11]}))
+    assert "{'origin': 3, 'dev': 0}" in str(excinfo.value)
+    assert "{'origin': 3, 'dev': 11}" in str(excinfo.value)
+    assert "'dev': 5" not in str(excinfo.value)
+    with pytest.raises(ValueError, match=r"X is missing the columns \['dev'\]"):
+        cl.predict(X.select("origin"))
+    with pytest.raises(TypeError, match=r"X must be a polars\.DataFrame"):
+        cl.predict(X.to_numpy())
+    with pytest.raises(TypeError, match="must have an integer dtype"):
+        cl.predict(X.with_columns(pl.col("dev").cast(pl.Float64)))
+
+    # Group columns must be convertible to the types of the training data.
+    grouped = X.with_columns(lob=pl.lit(1))
+    cl = ChainLadder(group_by="lob").fit(grouped, y)
+    assert_allclose(cl.predict(grouped.with_columns(pl.col("lob").cast(pl.Int8))), y)
+    assert_allclose(cl.predict(grouped.with_columns(lob=pl.lit("1"))), y)
+    with pytest.raises(TypeError, match="cannot be converted to the types of the"):
+        cl.predict(grouped.with_columns(lob=pl.lit("motor")))
+
+
+# ----------------------------------------------------------------------------
+# Invariances
+# ----------------------------------------------------------------------------
+def test_row_order_does_not_matter(two_lobs):
+    rng = np.random.default_rng(11)
+    weighted = two_lobs.with_columns(
+        weight=pl.Series(rng.uniform(0.5, 2, two_lobs.height))
+    )
+    shuffled = weighted.sample(fraction=1.0, shuffle=True, seed=7)
+    tail = Tail(1.01, se=0.01, sigma=5.0)
+    kwargs = {"group_by": "lob", "last_n": 6, "tail": tail}
+    a = ChainLadder(**kwargs).fit(weighted, weighted["claims"], weighted["weight"])
+    b = ChainLadder(**kwargs).fit(shuffled, shuffled["claims"], shuffled["weight"])
+    assert_frame_equal(a.factors_, b.factors_, rel_tol=RTOL)
+    assert_frame_equal(a.links_, b.links_, rel_tol=1e-9)
+    assert_frame_equal(
+        a.predict_ultimate(return_std=True),
+        b.predict_ultimate(return_std=True),
+        rel_tol=RTOL,
+    )
+
+
+def test_groups_are_fitted_independently(two_lobs):
+    tail = Tail(1.02, se=0.01, sigma=30.0)
+    kwargs = {"last_n": 7, "tail": tail, "smoother": WhittakerHenderson(lamb=10)}
+    together = ChainLadder(group_by="lob", **kwargs).fit(*xy(two_lobs))
+    for lob in ("motor", "mortgage"):
+        part = two_lobs.filter(lob=lob).drop("lob")
+        alone = ChainLadder(**kwargs).fit(*xy(part))
+
+        def of_group(df, lob=lob):
+            return df.filter(lob=lob).drop("lob")
+
+        assert_frame_equal(of_group(together.factors_), alone.factors_, rel_tol=RTOL)
+        assert_frame_equal(of_group(together.links_), alone.links_, rel_tol=1e-9)
+        for kw in ({"return_std": True}, {"total": True, "return_std": True}):
+            assert_frame_equal(
+                of_group(together.predict_ultimate(**kw)),
+                alone.predict_ultimate(**kw),
+                rel_tol=RTOL,
+            )
+        assert_frame_equal(
+            of_group(together.predict_development(return_std=True)).drop("calendar"),
+            alone.predict_development(return_std=True).drop("calendar"),
+            rel_tol=RTOL,
+        )
+        assert_frame_equal(
+            of_group(together.predict_cashflow()).drop("calendar"),
+            alone.predict_cashflow().drop("calendar"),
+            rel_tol=RTOL,
+        )
+
+
+@pytest.mark.parametrize("alpha", [0, 1, 2])
+def test_scale_equivariance(triangle, alpha):
+    """Claims in another currency give the same factors and scaled results."""
+    X, y = xy(triangle)
+    a = ChainLadder(alpha=alpha).fit(X, y)
+    b = ChainLadder(alpha=alpha).fit(X, y * 1000)
+    assert_allclose(b.factors_["f"], a.factors_["f"], rtol=RTOL)
+    assert_allclose(b.factors_["se"], a.factors_["se"], rtol=1e-9)
+    assert_frame_equal(
+        a.links_, b.links_.with_columns(pl.col("previous") / 1000), rel_tol=1e-8
+    )
+    for column in ("ultimate", "reserve", "std"):
+        assert_allclose(
+            b.predict_ultimate(return_std=True)[column],
+            a.predict_ultimate(return_std=True)[column] * 1000,
+            rtol=1e-9,
+        )
+
+
+def test_shifted_keys_give_the_same_results():
+    """Only differences of origin periods and of lags matter."""
+    rng = np.random.default_rng(5)
+    a = random_triangle(rng, 5)
+    b = a.with_columns(pl.col("origin") + 2019, pl.col("dev") - 1)
+    cl_a = ChainLadder().fit(*xy(a))
+    cl_b = ChainLadder().fit(*xy(b))
+    assert cl_b.factors_["dev"].to_list() == [1, 2, 3, 4]
+    assert_frame_equal(cl_a.factors_.drop("dev"), cl_b.factors_.drop("dev"))
+    assert_frame_equal(
+        cl_a.predict_ultimate(return_std=True).drop("origin", "latest_dev"),
+        cl_b.predict_ultimate(return_std=True).drop("origin", "latest_dev"),
+    )
+    assert cl_b.predict_development()["calendar"].min() == 2020
+
+
+# ----------------------------------------------------------------------------
+# Column names and types
+# ----------------------------------------------------------------------------
+def test_column_names_and_types(taylor_ashe):
+    X, y = taylor_ashe
+    reference = ChainLadder().fit(X, y)
+    renamed = X.select(
+        pl.lit("x").alias("line"),
+        pl.lit(7, dtype=pl.Int16).alias("region"),
+        pl.col("origin").cast(pl.Int32).alias("accident_year"),
+        pl.col("dev").cast(pl.UInt8).alias("lag"),
+        unused=pl.lit("ignored"),
+    )
+    cl = ChainLadder(
+        origin="accident_year", dev="lag", group_by=["line", "region"], tail=1.1
+    ).fit(renamed, y.to_numpy())
+    keys = {
+        "line": pl.String,
+        "region": pl.Int16,
+        "accident_year": pl.Int32,
+        "lag": pl.UInt8,
+    }
+    assert dict(cl.cells_.schema) == {**keys, "value": pl.Float64}
+    ultimate = cl.predict_ultimate(return_std=False)
+    assert ultimate.columns[:3] == ["line", "region", "accident_year"]
+    assert ultimate.schema["latest_dev"] == pl.UInt8
+    development = cl.predict_development()
+    assert {c: development.schema[c] for c in keys} == keys
+    assert cl.factors_["lag"].to_list() == list(range(2, 12))
+    assert cl.factors_.schema["lag"] == pl.UInt8
+    assert_allclose(
+        ultimate["ultimate"], reference.predict_ultimate()["ultimate"] * 1.1
+    )
+    assert cl.predict_cashflow().columns == [
+        "line",
+        "region",
+        "calendar",
+        "incremental",
+    ]
+    total = cl.predict_ultimate(total=True)
+    assert total.columns == ["line", "region", "latest", "ultimate", "reserve"]
+    # Cells to predict may come with other integer types.
+    query = pl.DataFrame({"line": "x", "region": 7, "accident_year": [10], "lag": [11]})
+    assert_allclose(cl.predict(query), ultimate["ultimate"][-1])
+
+
+@pytest.mark.parametrize(
+    "convert", [list, np.asarray, pl.Series, lambda y: y.cast(pl.Int64)]
+)
+def test_y_and_sample_weight_as_array_like(taylor_ashe, convert):
+    X, y = taylor_ashe
+    reference = ChainLadder().fit(X, y, sample_weight=np.ones(X.height))
+    cl = ChainLadder().fit(
+        X, convert(y), sample_weight=convert(pl.Series([1] * X.height))
+    )
+    assert_frame_equal(cl.factors_, reference.factors_)
+
+
+# ----------------------------------------------------------------------------
+# Weights and last_n
+# ----------------------------------------------------------------------------
+def test_sample_weight(triangle):
+    rng = np.random.default_rng(3)
+    weight = rng.uniform(0.2, 3, triangle.height)
+    weight[rng.choice(triangle.height, size=6, replace=False)] = 0
+    df = triangle.with_columns(weight=pl.Series(weight))
+    for alpha in (0, 1, 2):
+        cl = ChainLadder(alpha=alpha).fit(df, df["claims"], sample_weight=df["weight"])
+        expected = manual_fit(to_array(df), alpha, to_array(df, "weight"))
+        assert cl.factors_["n_links"].to_list() == expected["n_links"]
+        estimable = np.isfinite(expected["f"])
+        assert_allclose(cl.factors_["f"].fill_null(np.nan), expected["f"], rtol=RTOL)
+        assert cl.factors_["f"].is_not_null().to_list() == estimable.tolist()
+        assert_allclose(cl.factors_["volume"], expected["volume"], rtol=RTOL)
+        has_sigma = np.isfinite(expected["sigma"])
+        assert_allclose(
+            cl.factors_["sigma"].to_numpy()[has_sigma],
+            np.asarray(expected["sigma"])[has_sigma],
+            rtol=1e-9,
+        )
+    assert_frame_equal(
+        cl.links_.select("origin", "dev", "weight"),
+        df.filter(pl.col("dev") > 1).select("origin", "dev", "weight"),
+    )
+    excluded = cl.links_.filter(pl.col("weight") == 0)
+    assert excluded["residual"].null_count() == excluded.height
+
+
+def test_excluded_cell_is_still_used_as_previous_and_latest(taylor_ashe):
+    X, y = taylor_ashe
+    weight = X.select(
+        w=pl.when(pl.col("origin") + pl.col("dev") == 11).then(0.0).otherwise(1.0)
+    )["w"]
+    cl = ChainLadder().fit(X, y, sample_weight=weight)
+    reference = ChainLadder().fit(X, y)
+    # The latest diagonal does not enter the factors, but is still the start
+    # of the projection.
+    assert cl.factors_["n_links"].to_list() == [8, 7, 6, 5, 4, 3, 2, 1, 0]
+    assert_frame_equal(cl.latest_, reference.latest_)
+    assert cl.factors_["f"][0] != reference.factors_["f"][0]
+
+
+def test_weight_of_first_cell_has_no_effect(taylor_ashe):
+    X, y = taylor_ashe
+    weight = X.select(w=pl.when(pl.col("dev") == 1).then(0.0).otherwise(1.0))["w"]
+    assert_frame_equal(
+        ChainLadder().fit(X, y, sample_weight=weight).factors_,
+        ChainLadder().fit(X, y).factors_,
+    )
+
+
+def test_scaling_all_weights(taylor_ashe):
+    """Factors do not depend on the scale of the weights, sigma does."""
+    X, y = taylor_ashe
+    a = ChainLadder().fit(X, y)
+    b = ChainLadder().fit(X, y, sample_weight=np.full(X.height, 4.0))
+    assert_allclose(b.factors_["f"], a.factors_["f"], rtol=RTOL)
+    assert_allclose(b.factors_["se"], a.factors_["se"], rtol=RTOL)
+    assert_allclose(b.factors_["sigma"], 2 * a.factors_["sigma"], rtol=RTOL)
+    assert_frame_equal(a.links_.drop("weight"), b.links_.drop("weight"), rel_tol=1e-9)
+
+
+def test_weights_stay_with_their_cells(taylor_ashe):
+    """A weight belongs to a cell, also when the triangle grows by a diagonal."""
+    X, y = taylor_ashe
+    df = X.with_columns(
+        claims=y,
+        weight=pl.when((pl.col("origin") == 2) & (pl.col("dev") == 3))
+        .then(0.0)
+        .otherwise(1.0),
+    )
+    grown = ChainLadder().fit(df, df["claims"], sample_weight=df["weight"])
+    earlier = df.filter(pl.col("origin") + pl.col("dev") <= 10)
+    before = ChainLadder().fit(
+        earlier, earlier["claims"], sample_weight=earlier["weight"]
+    )
+    assert_frame_equal(
+        before.links_.drop("residual"),
+        grown.links_.join(before.links_, on=["origin", "dev"], how="semi").drop(
+            "residual"
+        ),
+    )
+    excluded = grown.links_.filter(pl.col("weight") == 0)
+    assert excluded.select("origin", "dev").rows() == [(2, 3)]
+
+
+@pytest.mark.parametrize("last_n", [1, 3, 9, 20])
+def test_last_n_is_a_sample_weight(taylor_ashe, last_n):
+    X, y = taylor_ashe
+    weight = X.select(
+        w=(pl.col("origin") + pl.col("dev") > 11 - last_n).cast(pl.Float64)
+    )["w"]
+    cl = ChainLadder(last_n=last_n).fit(X, y)
+    expected = ChainLadder().fit(X, y, sample_weight=weight)
+    assert_frame_equal(cl.factors_, expected.factors_)
+    assert_frame_equal(cl.links_, expected.links_)
+    assert cl.factors_["n_links"].max() == min(last_n, 9)
+    if last_n >= 9:
+        assert_frame_equal(cl.factors_, ChainLadder().fit(X, y).factors_)
+
+
+def test_last_n_combines_with_sample_weight(taylor_ashe):
+    X, y = taylor_ashe
+    rng = np.random.default_rng(2)
+    weight = pl.Series(rng.uniform(0.5, 2, X.height))
+    in_window = X.select(
+        w=(pl.col("origin") + pl.col("dev") > 11 - 4).cast(pl.Float64)
+    )["w"]
+    cl = ChainLadder(last_n=4).fit(X, y, sample_weight=weight)
+    expected = ChainLadder().fit(X, y, sample_weight=weight * in_window)
+    assert_frame_equal(cl.factors_, expected.factors_)
+
+
+def test_last_n_counts_from_the_latest_diagonal_of_each_group():
+    rng = np.random.default_rng(8)
+    old = random_triangle(rng, 6)  # latest diagonal: origin + dev = 7
+    new = random_triangle(rng, 6, first_origin=4)  # latest diagonal: 10
+    together = ChainLadder(group_by="lob", last_n=2).fit(*xy(stack(old=old, new=new)))
+    for lob, df in (("old", old), ("new", new)):
+        alone = ChainLadder(last_n=2).fit(*xy(df))
+        assert_frame_equal(
+            together.factors_.filter(lob=lob).drop("lob"), alone.factors_
+        )
+        assert alone.factors_["n_links"].to_list() == [2, 2, 2, 2, 1]
+
+
+def test_origin_length():
+    """Annual origin periods with quarterly development."""
+    rng = np.random.default_rng(4)
+    rows = []
+    # 3 accident years, observed until the end of year 2, i.e. 12 quarters.
+    for year in range(3):
+        cumulative = 0.0
+        for quarter in range(12 - 4 * year):
+            cumulative += rng.uniform(50, 150) * 0.8**quarter
+            rows.append((year, quarter, cumulative))
+    df = pl.DataFrame(rows, schema=["origin", "dev", "claims"], orient="row")
+
+    cl = ChainLadder(origin_length=4, last_n=4).fit(*xy(df))
+    development = cl.predict_development()
+    assert development["calendar"].equals(
+        (4 * development["origin"] + development["dev"]).alias("calendar")
+    )
+    assert development.filter("observed")["calendar"].max() == 11
+    assert development.filter(~pl.col("observed"))["calendar"].min() == 12
+    assert development.height == 3 * 12
+    # The last 4 diagonals are the last 4 quarters of every accident year.
+    used = cl.links_.filter(pl.col("weight") > 0)
+    assert (4 * used["origin"] + used["dev"] >= 8).all()
+    # Year 2 has only 4 cells, i.e. 3 links.
+    assert used.height == 4 + 4 + 3
+    unused = cl.links_.filter(pl.col("weight") == 0)
+    assert (4 * unused["origin"] + unused["dev"] < 8).all()
+    # Year 2 has to be developed from quarter 3 to quarter 11.
+    cashflow = cl.predict_cashflow()
+    assert cashflow["calendar"].to_list() == list(range(12, 20))
+    assert_allclose(
+        cashflow["incremental"].sum(), cl.predict_ultimate(total=True)["reserve"]
+    )
+
+    # With origin_length=1, these cells are not on common diagonals.
+    other = ChainLadder(last_n=4).fit(*xy(df))
+    assert not other.links_["weight"].equals(cl.links_["weight"])
+
+
+# ----------------------------------------------------------------------------
+# Data that cannot be handled
+# ----------------------------------------------------------------------------
+def test_previous_value_must_be_positive(taylor_ashe):
+    X, y = taylor_ashe
+    for bad in (0.0, -5.0):
+        claims = X.select(
+            y=pl.when((pl.col("origin") == 4) & (pl.col("dev") == 2))
+            .then(bad)
+            .otherwise(y)
+        )["y"]
+        with pytest.raises(
+            ValueError, match="previous cumulative value must be positive"
+        ) as excinfo:
+            ChainLadder().fit(X, claims)
+        assert f"{{'origin': 4, 'dev': 3, 'exposure': {bad}, 'weight': 1.0}}" in str(
+            excinfo.value
+        )
+        # The link out of this cell can be excluded.
+        weight = X.select(
+            w=pl.when((pl.col("origin") == 4) & (pl.col("dev") == 3))
+            .then(0.0)
+            .otherwise(1.0)
+        )["w"]
+        cl = ChainLadder().fit(X, claims, sample_weight=weight)
+        assert cl.factors_["n_links"][1] == 7
+
+
+def test_data_without_links():
+    diagonal = pl.DataFrame({"origin": [1, 2, 3], "dev": [3, 2, 1]})
+    with pytest.raises(
+        ValueError, match=r"No development factor can be estimated.*used\.$"
+    ):
+        ChainLadder().fit(diagonal, [3.0, 2.0, 1.0])
+    # A tail alone does not help: the lags before it have no factor.
+    cl = ChainLadder(tail=1.5).fit(diagonal, [3.0, 2.0, 1.0])
+    with pytest.raises(ValueError, match="needs a development factor"):
+        cl.predict_ultimate()
+    # It does, if all origin periods are at the last lag.
+    last_lag = pl.DataFrame({"origin": [1, 2, 3], "dev": [3, 3, 3]})
+    cl = ChainLadder(tail=1.5).fit(last_lag, [3.0, 2.0, 1.0])
+    assert cl.predict_ultimate()["ultimate"].to_list() == [4.5, 3.0, 1.5]
+
+    grouped = pl.DataFrame(
+        {"lob": ["a", "a", "b"], "origin": [1, 1, 1], "dev": [1, 2, 1]}
+    )
+    with pytest.raises(ValueError, match="for the following groups") as excinfo:
+        ChainLadder(group_by="lob").fit(grouped, [1.0, 2.0, 1.0])
+    assert "{'lob': 'b'}" in str(excinfo.value)
+    assert "{'lob': 'a'}" not in str(excinfo.value)
+    # The same holds with a smoother or a tail from a curve.
+    no_links = grouped.filter(pl.col("dev") == 1)
+    cl = ChainLadder(group_by="lob", smoother=WhittakerHenderson())
+    with pytest.raises(ValueError, match="No development factor can be estimated"):
+        cl.fit(no_links, [1.0, 1.0])
+    y = [100.0, 150.0, 165.0, 170.0, 80.0, 120.0, 132.0, 50.0, 75.0, 7.0]
+    grouped = pl.DataFrame(
+        {
+            "lob": ["a"] * 9 + ["b"],
+            "origin": [1, 1, 1, 1, 2, 2, 2, 3, 3, 1],
+            "dev": [1, 2, 3, 4, 1, 2, 3, 1, 2, 1],
+        }
+    )
+    cl = ChainLadder(group_by="lob", tail=Tail(ExponentialDecay()))
+    with pytest.raises(
+        ValueError, match="tail factor cannot be estimated for"
+    ) as excinfo:
+        cl.fit(grouped, y)
+    assert "{'lob': 'b'}" in str(excinfo.value)
+
+
+def test_missing_factor_is_reported_by_predict(taylor_ashe):
+    X, y = taylor_ashe
+    weight = X.select(w=pl.when(pl.col("dev") == 6).then(0.0).otherwise(1.0))["w"]
+    cl = ChainLadder().fit(X, y, sample_weight=weight)
+    row = cl.factors_.filter(dev=6).row(0, named=True)
+    assert row["n_links"] == 0
+    assert row["f"] is None
+    assert row["volume"] == 0
+    with pytest.raises(ValueError, match="needs a development factor") as excinfo:
+        cl.predict_ultimate()
+    assert "{'dev': 6}" in str(excinfo.value)
+    with pytest.raises(ValueError, match="needs a development factor"):
+        cl.predict(X)
+
+
+def test_standard_errors_need_sigma():
+    """Two origin periods give a factor, but no estimate of its uncertainty."""
+    X = pl.DataFrame({"origin": [1, 1, 2], "dev": [1, 2, 1]})
+    cl = ChainLadder().fit(X, [100.0, 150.0, 80.0])
+    assert cl.factors_["f"].to_list() == [1.5]
+    assert cl.factors_["sigma"].to_list() == [None]
+    assert cl.predict_ultimate()["ultimate"].to_list() == [150.0, 120.0]
+    with pytest.raises(ValueError, match="needs 'sigma' and 'se'") as excinfo:
+        cl.predict_ultimate(return_std=True)
+    assert "{'dev': 2}" in str(excinfo.value)
+
+
+def test_equal_link_ratios_give_zero_sigma():
+    X = pl.DataFrame({"origin": [1, 1, 1, 2, 2, 3], "dev": [1, 2, 3, 1, 2, 1]})
+    cl = ChainLadder().fit(X, [100.0, 150.0, 165.0, 80.0, 120.0, 50.0])
+    assert cl.factors_["f"].to_list() == [1.5, 1.1]
+    assert cl.factors_["sigma"][0] == 0
+    # The residuals of a perfect fit are not defined.
+    assert cl.links_["residual"].null_count() == 3
+
+
+@pytest.mark.parametrize(
+    ("params", "error", "match"),
+    [
+        ({"alpha": "1"}, ValueError, "alpha must be a finite number"),
+        ({"alpha": float("nan")}, ValueError, "alpha must be a finite number"),
+        ({"alpha": True}, ValueError, "alpha must be a finite number"),
+        ({"last_n": 0}, ValueError, "last_n must be a positive integer or None"),
+        ({"last_n": 2.5}, ValueError, "last_n must be a positive integer or None"),
+        ({"origin_length": 0}, ValueError, "origin_length must be a positive integer"),
+        ({"origin_length": None}, ValueError, "origin_length must be a positive"),
+        ({"smoother": "whittaker"}, TypeError, "smoother must be a smoother"),
+        ({"factors": {"dev": [2], "f": [1.5]}}, TypeError, "factors must be a polars"),
+        ({"tail": "1.05"}, TypeError, "tail must be a number, a Tail or None"),
+        ({"tail": 0}, ValueError, "tail factor must be positive"),
+        ({"tail": Tail(1.05, se=-1)}, ValueError, "se must be a non-negative number"),
+        ({"origin": "f"}, ValueError, "reserved"),
+        ({"dev": "origin"}, ValueError, "must be different columns"),
+        ({"group_by": 3}, TypeError, "is not iterable"),
+    ],
+)
+def test_invalid_parameters(taylor_ashe, params, error, match):
+    with pytest.raises(error, match=match):
+        ChainLadder(**params).fit(*taylor_ashe)
+
+
+def test_invalid_input(taylor_ashe):
+    X, y = taylor_ashe
+    cl = ChainLadder()
+    with pytest.raises(TypeError, match=r"X must be a polars\.DataFrame, got ndarray"):
+        cl.fit(X.to_numpy(), y)
+    with pytest.raises(ValueError, match="X has no rows"):
+        cl.fit(X.clear(), y.clear())
+    with pytest.raises(ValueError, match="y has 54 elements, but X has 55 rows"):
+        cl.fit(X, y[:-1])
+    with pytest.raises(ValueError, match="sample_weight has 3 elements"):
+        cl.fit(X, y, sample_weight=[1, 1, 1])
+    with pytest.raises(ValueError, match="sample_weight must not be negative"):
+        cl.fit(X, y, sample_weight=-np.ones(X.height))
+    with pytest.raises(ValueError, match="y must not contain null, NaN or infinite"):
+        cl.fit(X, pl.Series([None, *y.to_list()[1:]]))
+    with pytest.raises(ValueError, match="sample_weight must not contain null, NaN"):
+        cl.fit(X, y, sample_weight=np.full(X.height, np.nan))
+    with pytest.raises(TypeError, match="y must be numeric"):
+        cl.fit(X, y.cast(pl.String))
+    with pytest.raises(TypeError, match="y could not be converted"):
+        cl.fit(X, [[1.0, 2.0], [3.0]] * 27 + [[1.0]])
+    with pytest.raises(ValueError, match="duplicate cells"):
+        cl.fit(pl.concat([X, X]), pl.concat([y, y]))
+    with pytest.raises(ValueError, match="must be consecutive integers"):
+        cl.fit(X.filter(pl.col("dev") != 4), y.filter(X["dev"] != 4))
+    with pytest.raises(ValueError, match=r"X is missing the columns \['lob'\]"):
+        ChainLadder(group_by="lob").fit(X, y)
+
+
+# ----------------------------------------------------------------------------
+# scikit-learn API
+# ----------------------------------------------------------------------------
+def test_get_and_set_params():
+    cl = ChainLadder(smoother=WhittakerHenderson(), tail=Tail(1.05))
+    params = cl.get_params()
+    assert set(cl.get_params(deep=False)) == {
+        *["origin", "dev", "group_by", "origin_length"],
+        *["alpha", "last_n", "smoother", "factors", "tail"],
+    }
+    assert params["smoother__lamb"] == "reml"
+    assert params["tail__factor"] == 1.05
+    cl.set_params(alpha=2, smoother__lamb=10.0, tail__se=0.01)
+    assert cl.alpha == 2
+    assert cl.smoother.lamb == 10.0
+    assert cl.tail.se == 0.01
+
+
+def test_fit_does_not_change_parameters(taylor_ashe):
+    factors = pl.DataFrame({"dev": [2], "f": [3.0]})
+    cl = ChainLadder(alpha=1, tail=1.05, factors=factors, group_by=None)
+    before = cl.get_params()
+    assert cl.fit(*taylor_ashe) is cl
+    after = cl.get_params()
+    assert all(after[name] is before[name] for name in before)
+    assert isinstance(cl.alpha, int)
+    assert cl.tail == 1.05
+
+
+def test_clone_and_repr(taylor_ashe):
+    factors = ChainLadder().fit(*taylor_ashe).factors_
+    cl = ChainLadder(
+        last_n=5, smoother=WhittakerHenderson(lamb=3), factors=factors, tail=Tail(1.1)
+    ).fit(*taylor_ashe)
+    cloned = clone(cl)
+    assert not hasattr(cloned, "factors_")
+    assert cloned.smoother is not cl.smoother
+    assert cloned.factors is not cl.factors
+    assert_frame_equal(cloned.factors, cl.factors)
+    assert_frame_equal(cloned.fit(*taylor_ashe).factors_, cl.factors_)
+    assert repr(ChainLadder(last_n=5, tail=Tail(1.1))) == (
+        "ChainLadder(last_n=5, tail=Tail(factor=1.1))"
+    )
+    assert "factors=shape: (9, 9)" in repr(cl)
+    assert "ChainLadder" in cl._repr_html_()
+
+
+def test_refit_overwrites(taylor_ashe, mortgage):
+    cl = ChainLadder().fit(*taylor_ashe)
+    cl.fit(*mortgage)
+    assert_frame_equal(cl.factors_, ChainLadder().fit(*mortgage).factors_)
+    assert cl.predict_ultimate().height == 9
+
+
+def test_pickle(two_lobs):
+    cl = ChainLadder(
+        group_by="lob",
+        smoother=WhittakerHenderson(),
+        tail=Tail(1.02, se=0.01, sigma=10.0),
+    ).fit(*xy(two_lobs))
+    restored = pickle.loads(pickle.dumps(cl))
+    assert_frame_equal(restored.factors_, cl.factors_)
+    assert_frame_equal(
+        restored.predict_ultimate(return_std=True), cl.predict_ultimate(return_std=True)
+    )
