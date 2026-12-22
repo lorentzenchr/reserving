@@ -1,0 +1,915 @@
+# API design
+
+**Status:** proposal, 2026-12-22. Nothing described here is implemented yet.
+Items marked *open* still need a decision, see [§20].
+
+This document records the API design of `reserving`, the alternatives that were
+considered, and why they were rejected.
+
+## 1. Requirements
+
+1. Fit chain ladder as weighted least squares with the usual options:
+   last n diagonals, excluded link ratios, different averaging of link ratios.
+   [§3], [§8]
+2. Allow different granularity of origin and development periods, e.g. annual
+   origins with quarterly development. [§18]
+3. Predict ultimates and every increment until the end of development. [§7]
+4. Quantify uncertainty, for example with Mack's formulas or with bootstrapping.
+   [§9]
+5. Smooth development factors. [§10]
+6. Add tail factors. [§10]
+7. Allow manual overrides of factors (actuarial judgement). [§8]
+8. Be compatible with scikit-learn, in particular with `GridSearchCV` (avoid a
+   package-specific search class). [§5], [§11]
+9. Allow other one-step models than weighted least squares. [§12]
+10. Use other exposure measures instead of the last diagonal. [§13]
+11. Allow for frequency-severity as well as IBNR-RBNS models. [§14]
+12. Allow for diagnostics, in particular plots. [§15]
+13. Easy to apply in practice and to automate, for one or for hundreds of
+    triangles. [§4], [§18]
+14. Models can be persisted and loaded in a secure way. [§16]
+15. Production grade: strict input validation, no silent choices, reproducible
+    results, well tested. [§18]
+
+## 2. Summary of decisions
+
+| Topic | Decision | Status | Section |
+|---|---|---|---|
+| Data container | Long polars frames, no triangle class | decided | [§4] |
+| Convenience | Helper functions for display, validation and conversion | decided | [§17] |
+| Sample unit | One row is one cell (origin, development lag) | proposed | [§5] |
+| Estimator contract | `fit(X, y, sample_weight)` with `X` = cell keys, `y` = cumulative claims | *open* | [§5] |
+| State | The fitted model stores the training cells | decided | [§5] |
+| Framework | scikit-learn estimator (`BaseEstimator`), hard dependency | *open* | [§5] |
+| Model composition | One estimator, with smoother and tail as parameter objects | proposed | [§6] |
+| Prediction | Several `predict_*` methods on the fitted model, no result object | decided | [§7] |
+| Weights | `sample_weight` is the user weight; volume enters through exposure and `alpha` | proposed | [§8] |
+| Overrides | A frame in the same format as `factors_` | proposed | [§8] |
+| Uncertainty | Mack (1999) recursion; explicit inputs where no estimator exists | proposed | [§9] |
+| Bootstrap | Meta-estimator with own resampling loop, after Mack | *open* | [§9] |
+| Smoothing | Parameter object; Whittaker-Henderson with optional weights | proposed | [§10] |
+| Hyperparameter search | `GridSearchCV` plus a diagonal splitter and a scorer factory | decided | [§11] |
+| Other one-step models | Separate estimator on a shared base, after chain ladder | *open* | [§12] |
+| Other exposure measures | Exposure is a column of `X`; shared internals take it from the start | proposed | [§13] |
+| Several measures | Independent measures through `group_by`; frequency-severity as two steps linked by the exposure | proposed | [§14] |
+| Diagnostics | Frames first, plots as thin optional layer | proposed | [§15] |
+| Persistence | Fitted state is only scalars, strings and frames; format chosen later | *open* | [§16] |
+| Granularity | Integer development lag plus `origin_length` | proposed | [§18] |
+| Many triangles | `group_by` in the core from the first version | *open* | [§18] |
+| Dependencies | polars >= 2.0, scipy >= 1.18 | decided | [§19] |
+
+## 3. The model
+
+Chain ladder is treated as a regression problem, not as a triangle algorithm.
+
+Let $C_{i,j}$ be the cumulative claims of origin period $i$ at development lag
+$j$. The model of Mack (1999) is
+
+$$
+E[C_{i,j} \mid C_{i,j-1}] = f_j \, C_{i,j-1}, \qquad
+\operatorname{Var}[C_{i,j} \mid C_{i,j-1}] = \frac{\sigma_j^2 \, C_{i,j-1}^{2-\alpha}}{w_{i,j}} .
+$$
+
+The pair $(C_{i,j-1}, C_{i,j})$ is called a *link*, and $F_{i,j} = C_{i,j} / C_{i,j-1}$
+its *link ratio*. The factor $f_j$ is the weighted least squares estimate of a
+regression through the origin of $C_{i,j}$ on $C_{i,j-1}$:
+
+$$
+\hat f_j = \frac{\sum_i w_{i,j} \, C_{i,j-1}^{\alpha} \, F_{i,j}}{\sum_i w_{i,j} \, C_{i,j-1}^{\alpha}},
+\qquad
+\hat\sigma_j^2 = \frac{1}{n_j - 1} \sum_i w_{i,j} \, C_{i,j-1}^{\alpha} \, (F_{i,j} - \hat f_j)^2 .
+$$
+
+- $\alpha = 1$ is the classical volume-weighted chain ladder, $\alpha = 0$ the simple
+  average of link ratios, $\alpha = 2$ ordinary least squares through the origin.
+- $w_{i,j} \ge 0$ are user weights with default 1. A weight of 0 excludes a link.
+- $n_j$ is the number of links with positive weight.
+
+Prediction is the recursive application of the one-step prediction, starting from
+the latest observed cell of each origin:
+$\hat C_{i,j} = \hat f_j \, \hat C_{i,j-1}$.
+
+**Exposure view.** With the increment $X_{i,j} = C_{i,j} - C_{i,j-1}$ and the
+*exposure* $e_{i,j} = C_{i,j-1}$, the same model reads
+
+$$
+E[X_{i,j} \mid e_{i,j}] = m_j \, e_{i,j}, \qquad
+\operatorname{Var}[X_{i,j} \mid e_{i,j}] = \frac{\sigma_j^2 \, e_{i,j}^{2-\alpha}}{w_{i,j}},
+\qquad f_j = 1 + m_j .
+$$
+
+This is a ratio response $X_{i,j} / e_{i,j}$ with an exposure, as known from claims
+frequency models: for $\alpha = 1$ the exposure is the weight. Chain ladder is the
+case where the exposure is the previous cumulative value. It is unknown for
+future cells, which is why prediction is recursive.
+
+Three consequences shape the API:
+
+- **Fitting needs links, not triangles.** A link only needs the previous cell of
+  the same origin. No square shape and no common calendar is required.
+- **The one-step model is replaceable.** Anything that predicts the next value
+  from the previous one can be plugged into the same recursion, see [§12].
+- **The exposure is replaceable.** Premium or claim numbers can take the place
+  of the previous cumulative value, see [§13].
+
+**Indexing convention.** $f_j$ develops lag $j-1$ *to* lag $j$. This differs from
+Mack's papers, where $f_j$ develops $j$ to $j+1$. It follows from the rule used
+throughout the package: *everything on a row refers to the step into that cell*
+(previous value, link ratio, weight, factor).
+
+## 4. Data container
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Triangle class** (as in chainladder-python and R's ChainLadder) | Prints as a triangle; validated once at construction; carries its metadata | A second dataframe library to maintain; many groups need a collection or a 4D structure; data must be converted in and out; a diagonal holdout cannot be expressed by row indices, so scikit-learn's search tools do not apply |
+| **Wide frame** (origins in rows, lags in columns) | Familiar picture | Column names carry data; mixed granularity gives ragged shapes; a diagonal cut runs inside rows |
+| **Long frame** (one row per cell) | What databases deliver; `group_by` scales to hundreds of triangles; joins with premium or exposure are native; no square-shape assumption; rows can be split by index | Does not look like a triangle; validated on every `fit`; cumulative or incremental is not visible in the data |
+
+**Decision: long polars frames.** The three weak points are closed by functions
+instead of a type, see [§17]:
+
+- display: `to_wide`,
+- early errors: `validate_triangle`,
+- cumulative vs. incremental: the core accepts cumulative claims only, with
+  `to_cumulative` at the boundary.
+
+A further reason is that existing libraries already offer a triangle class. A
+long-frame API is the design that is missing.
+
+Only polars frames are accepted in the first version. Other dataframe libraries
+can be supported later through narwhals without changing the API.
+
+## 5. The estimator contract
+
+### 5.1 What is a row?
+
+`GridSearchCV` only knows rows: it splits by row index and expects one prediction
+per test row. The choice of the sample unit therefore decides whether it can be
+reused.
+
+| Row = | Container | `predict` | Diagonal holdout by row index |
+|---|---|---|---|
+| Link (previous value → next value) | Long frame | One step only; a multi-step prediction would have to create rows | Yes |
+| **Cell (origin, lag)**, model stores the training cells | Long frame | One value per row at any horizon | Yes |
+| Origin period | Wide frame | One ultimate per row | No |
+| Whole triangle | Triangle class | One result per triangle | No |
+
+**Proposal: a row is a cell.** `predict` answers "what is the cumulative value of
+this cell?" for every row it is given, so it never creates rows:
+
+| Row (origin $i$, lag $j$) | `predict` returns |
+|---|---|
+| Cell is in the training data | The observed value |
+| Lag $j$ is after the latest observed lag of origin $i$ | The projection from the latest observed cell |
+| Lag $j$ is beyond the last lag that has a factor | Error |
+| Origin $i$ is not in the training data | Error |
+
+Returning the observed value for training cells follows Mack's framework, where
+everything is conditional on the observed data. It also makes increments easy:
+the increment of the first future cell is its prediction minus the prediction of
+the cell before.
+
+In a grid search the test rows already exist (the held-out diagonals). Rows are
+only *created* when projecting to ultimate in production. That is done by
+separately named methods, see [§7].
+
+**The fitted model stores the training cells**, as scikit-learn's nearest neighbours or
+Gaussian process estimators store their training data. This is needed to start the
+projection, and it also serves the diagnostics and the bootstrap. Triangles are
+small, so the size of the estimator is not a concern. Two consequences:
+
+- The model cannot predict an origin it has not seen.
+- A persisted model contains the training triangle, see [§16].
+
+### 5.2 Where is the target?
+
+| Option | Pros | Cons |
+|---|---|---|
+| `fit(df)` with the value column named in the constructor | One frame in | No `y_true`, so scikit-learn's standard scorers do not work |
+| **`fit(X, y)`**, `X` = key columns, `y` = cumulative claims | Standard scorers work unmodified; the scorer receives the keys with the test rows | One extra `select` for the user; `X` and `y` must stay row-aligned, so joins and filters have to be done before they are separated |
+
+**Proposal: `fit(X, y, sample_weight=None)`.** `X` holds the origin, the lag and the
+group columns. Further columns are ignored by chain ladder. Other estimators use
+them as exposure ([§13]) or as features ([§12]).
+
+### 5.3 scikit-learn
+
+**Proposal:** estimators inherit from `sklearn.base.BaseEstimator`, so scikit-learn
+becomes a hard dependency. Smoothers and tails are parameter objects with
+`get_params`, so that nested parameters such as `smoother__lamb` can be tuned.
+
+The estimators follow scikit-learn's conventions (constructor only stores
+parameters, fitted attributes end with `_`, `clone` works). They deliberately do
+not follow its array contract: `X` must be a frame with named columns, so
+`check_estimator` is not expected to pass.
+
+### 5.4 Evidence from a prototype
+
+A throwaway prototype of this contract was run with polars 2.2, scikit-learn 1.10
+and scipy 1.18:
+
+- `GridSearchCV` works unmodified with a polars `X` and `y`, a custom diagonal
+  splitter, a standard scorer string, and `sample_weight` passed to `fit`, with
+  and without metadata routing.
+- A custom scorer receives polars slices of `X` and `y`.
+- `clone` works with a polars frame as constructor parameter.
+- `cross_val_predict` does **not** work: it requires the test sets to partition the
+  data, which diagonal splits do not. See [§15] for the replacement.
+- The formulas of [§3] and [§9] reproduce the results for the Taylor/Ashe
+  triangle of Mack (1993).
+
+## 6. Model composition
+
+| Option | Pros | Cons |
+|---|---|---|
+| **A. One estimator, flat parameters** `ChainLadder(last_n=5, tail=1.02, smooth="wh", lamb=1e4)` | Simplest to learn | Every new smoother or tail method changes the signature |
+| **B. Pipeline of transformers** (chainladder-python style) | Composable; familiar | See below |
+| **C. Functions and value objects** `estimate(df) -> pattern`, `smooth(pattern)`, `project(df, pattern)` | Every stage is inspectable; manual overrides are natural | No single configurable object, so no `clone`, no `set_params`, no grid search |
+| **D. One estimator with parameter objects**, built on internal functions as in C | One entry point; extensible without signature changes; tunable nested parameters | Most design effort up front |
+
+**Why not a pipeline (B)?** In a scikit-learn pipeline, every step but the last
+transforms the data and hands it to the next step. Estimating, smoothing and
+extending a development pattern does not change the claims data. What has to be
+handed from step to step is the pattern, i.e. fitted model state. In
+chainladder-python, a step therefore returns the triangle with the pattern
+attached to it as attributes, and the next step reads and modifies these
+attributes. This only works with a data object that can carry such attributes,
+i.e. a triangle class. A plain frame cannot.
+
+**Proposal: D.**
+
+```python
+import reserving as rs
+
+cl = rs.ChainLadder(
+    origin="origin",        # column names in X
+    dev="dev",
+    group_by=None,          # columns identifying independent triangles
+    origin_length=1,        # development periods per origin period
+    alpha=1.0,              # variance exponent, see section 3
+    last_n=None,            # use only the latest n diagonals for the factors
+    smoother=None,          # e.g. rs.WhittakerHenderson(lamb=1e4)
+    factors=None,           # manual overrides
+    tail=None,              # e.g. rs.Tail(1.02, se=0.01, sigma=50.0)
+)
+cl.fit(X, y, sample_weight=None)
+```
+
+The factors pass through a fixed sequence: **estimate → smooth → override → tail**.
+The fitted attribute `factors_` is the audit trail, with one row per group and
+lag:
+
+| Column | Meaning |
+|---|---|
+| `dev` | Lag the factor develops to |
+| `n_links` | Number of links with positive weight |
+| `volume` | $\sum_i w_{i,j} \, C_{i,j-1}^{\alpha}$ |
+| `f_raw` | Estimated factor |
+| `f_smooth` | Factor after smoothing |
+| `f` | Final factor used for prediction |
+| `sigma`, `se` | $\hat\sigma_j$ and the standard error of the factor |
+| `source` | `"estimated"`, `"smoothed"`, `"override"` or `"tail"` |
+
+Other fitted attributes: `latest_` (latest observed cell per origin) and `links_`
+(one row per link with previous value, link ratio, weight and standardised
+residual, for the diagnostics and the bootstrap).
+
+## 7. Prediction
+
+| Option | Pros | Cons |
+|---|---|---|
+| **Several methods on the fitted model** | Discoverable; no new type; the fitted model already holds everything | Method list grows with new quantities |
+| One wide frame | One call | Mixes values per cell and per origin |
+| Separate result object | Each table has one level of detail | A second object next to the fitted model, which already is the result |
+
+**Decision: several methods.**
+
+`predict(X, return_std=False)` is the only primitive. It returns one value per
+row of `X` as an array, or a tuple of two arrays with `return_std=True`, as
+`GaussianProcessRegressor` does.
+
+The other methods build the future cells themselves, aggregate, and return a
+polars frame:
+
+| Method | Rows | Columns besides the keys |
+|---|---|---|
+| `predict_development(return_std=False)` | Every cell of every origin up to the end of development | `calendar`, `observed`, `cumulative`, `incremental`, `std` |
+| `predict_ultimate(total=False, return_std=False)` | One per origin, or one per group with `total=True` | `latest_dev`, `latest`, `ultimate`, `reserve`, `std` |
+| `predict_cashflow()` | One per future calendar period | `incremental` |
+
+- **`total` exists because standard errors are not additive.** The reserves of
+  different origins share the same estimated factors, so the model has to
+  compute the standard error of their sum itself. Point predictions can be
+  summed with polars.
+- **No aggregation across groups.** A total over several triangles would need an
+  assumption about their dependence, which the model does not have.
+- **Scope of the analytic standard errors:** future cumulative cells, ultimates
+  and reserves per origin, and their totals. Standard errors of single increments
+  and of calendar period cash flows need covariances that Mack's recursion does
+  not provide. They are left to the bootstrap.
+
+## 8. Selection, weights and overrides
+
+### 8.1 Three quantities, three roles
+
+| Quantity | Role | Where it comes from |
+|---|---|---|
+| User weight $w_{i,j}$ | Selects or down-weights single links | `sample_weight`, default 1 |
+| Exposure $e_{i,j}$ | What the increment is proportional to | The previous cumulative value for chain ladder, otherwise a column of `X` ([§13]) |
+| Exponent $\alpha$ | How the variance depends on the exposure | Constructor parameter |
+
+The weight in the least squares problem for the link ratio is the product
+$w_{i,j} \, e_{i,j}^{\alpha}$.
+
+**Why is the previous cumulative value not passed as `sample_weight`?** Passing it
+explicitly would mirror a regression of link ratios with volume weights. It was
+rejected for three reasons:
+
+- **Future cells have weights too.** Their process variance depends on the
+  predicted previous value. The model can only compute it if it knows the rule
+  ($\alpha$), not if it was handed numbers for the training rows.
+- **An exposure is more than a weight.** It defines the response (increment per
+  exposure) and scales the prediction (rate times exposure). A different
+  `sample_weight` with the same response only gives a differently weighted
+  average of link ratios, which is still chain ladder.
+- **The default must be the standard method.** `fit(X, y)` without weights gives
+  volume-weighted chain ladder.
+
+Fully explicit weights remain possible: `alpha=0` with `sample_weight=s` gives
+$\hat f_j = \sum_i s_{i,j} F_{i,j} / \sum_i s_{i,j}$ for any $s$. Standard errors
+then assume a weight of 1 for future cells.
+
+### 8.2 Selection
+
+**User weights are the canonical form of selection.** Excluded link ratios,
+excluded origins and excluded calendar periods all reduce to weights $w_{i,j}$,
+which are exactly what Mack (1999) uses.
+
+- **Cell-level exclusions are data.** They are passed as `sample_weight`. The
+  weight on row $(i, j)$ belongs to the link into that cell; the weight of the
+  first lag of an origin is ignored. Because the weight sits on the row, it is
+  label-based for free: it still refers to the same cell after the triangle has
+  grown by a diagonal. In production, exclusions can live in a table that is
+  joined to the data.
+- **Rules are hyperparameters.** `last_n` is relative to the latest diagonal and
+  can be tuned. Further rules, such as dropping the highest and lowest link
+  ratio, can be added as parameters later.
+
+### 8.3 Overrides
+
+Overrides are given as a frame with the columns `dev` and `f`, plus the group
+columns if factors differ by group, and optionally `sigma` and `se`:
+
+```python
+overrides = pl.DataFrame({"dev": [9, 10], "f": [1.010, 1.005]})
+cl = rs.ChainLadder(factors=overrides).fit(X, y)
+```
+
+- Lags present in the frame replace the estimated or smoothed factor.
+- Missing `sigma` or `se` keep the estimated values. Passing `se=0` declares a
+  factor as known.
+- **Applying a fitted pattern to other data** is the same mechanism: pass
+  `other.factors_` as `factors`. This covers fitting on market data or on last
+  quarter's triangle and applying the pattern to the current diagonal.
+
+## 9. Uncertainty
+
+### 9.1 Mack's formulas
+
+Standard errors use the recursion of Mack (1999):
+
+$$
+\operatorname{se}(\hat C_{i,j})^2 = \hat C_{i,j-1}^2
+\left( \frac{\hat\sigma_j^2}{\hat C_{i,j-1}^{\alpha}} + \operatorname{se}(\hat f_j)^2 \right)
++ \operatorname{se}(\hat C_{i,j-1})^2 \, \hat f_j^2,
+\qquad
+\operatorname{se}(\hat f_j)^2 = \frac{\hat\sigma_j^2}{\sum_i w_{i,j} \, C_{i,j-1}^{\alpha}},
+$$
+
+starting with a standard error of zero at the latest observed cell. Future cells
+have a user weight of 1. For totals over origins, the same recursion is run on
+the sum, which accounts for the shared factors. For $\alpha = 1$ it equals the
+closed formula of Mack (1993).
+
+The recursion is preferred over the closed formula because it only needs `f`,
+`sigma` and `se` per lag. It therefore also works for tail factors, overrides and
+smoothed factors, and it yields a standard error for every future cell.
+
+**Where no estimator exists, the choice is explicit:**
+
+| Case | Behaviour |
+|---|---|
+| Lag with a single link ($n_j = 1$) | $\hat\sigma_j$ is extrapolated with the rule of Mack (1993). Other rules can be added as an option. |
+| Tail factor | `sigma` and `se` must be given, or a rule must be chosen by name. Without them, point predictions work and `return_std=True` raises an error. |
+| Override | `sigma` and `se` from the override frame, otherwise the estimated values, see [§8]. |
+| Smoothed factor | `sigma` and `se` of the raw fit are carried over. This is an approximation and is documented as such. The bootstrap repeats the smoothing in every replicate and does not need it. |
+
+### 9.2 Bootstrap
+
+*Open.* The bootstrap complements Mack's formulas where they end: increments,
+cash flows, quantiles, smoothed factors and general one-step models.
+
+**Proposal:** a meta-estimator `Bootstrap(estimator, n_resamples, random_state)`
+that resamples the standardised residuals of `links_`, refits clones of the
+estimator and simulates the future cells forward, with a `scipy.stats`
+distribution for the process noise (England & Verrall, 2006).
+
+- **The target is the full predictive distribution**, because reserving needs
+  quantiles.
+- **`scipy.stats.bootstrap` is not sufficient.** It returns confidence intervals
+  of a statistic and cannot include process noise, so the package needs its own
+  resampling loop. `links_` exposes the residuals for users who want to call
+  `scipy.stats.bootstrap` themselves.
+
+## 10. Smoothing and tail
+
+A **smoother** is a parameter object that maps the estimated factors of one
+triangle to smoothed factors. With `group_by`, every group is smoothed
+separately.
+
+- `WhittakerHenderson(lamb, order=2, weights="volume")` wraps
+  `scipy.signal.whittaker_henderson`.
+  - `weights="volume"` uses the column `volume` of `factors_`. The smoothed
+    factors then preserve the volume-weighted sum of the factors.
+  - `weights=None` smooths unweighted and gives every lag the same influence.
+  - It handles non-monotone patterns, because it smooths the factors themselves
+    and assumes no functional form.
+- Parametric curves such as exponential decay or inverse power. They can also
+  extrapolate beyond the last lag and therefore serve as tail estimators.
+- A range (`start_dev`) restricts smoothing to later lags.
+
+A **tail** is one additional development step from the last lag $J$ to ultimate.
+It appears in `factors_` as lag $J + 1$ with `source = "tail"`.
+
+- `tail=1.02` or `rs.Tail(1.02)` sets a factor for point predictions.
+- `rs.Tail(1.02, se=0.01, sigma=50.0)` adds what Mack (1999) needs.
+- A parametric curve estimates the tail from the fitted factors.
+
+## 11. Model selection
+
+Reserving methods and their options are selected by their prediction error on
+held-out diagonals, as proposed by Balona & Richman (2020). The search itself is
+`GridSearchCV` as it is. The package adds two pieces.
+
+**`DiagonalSplit(n_splits, test_size=1)`** is a time series split by calendar
+period. Every fold trains on all cells up to a diagonal and tests on the
+following `test_size` diagonals.
+
+- Test cells are restricted to what the training data can predict: the origin
+  must be in the training data, and the lag must be the target of at least one
+  training link. The cell of the oldest origin is therefore never tested.
+- Late lags are estimated from few links in the truncated triangles, and a
+  single 10 × 10 triangle gives a noisy score. Cross-validation is most
+  convincing across many groups.
+
+**A scorer factory** covers the different notions of prediction error. They
+reduce to four independent choices:
+
+| Choice | Options |
+|---|---|
+| Test cells | All held-out cells, or only the latest known cell per origin |
+| Scale | Cumulative or incremental |
+| Aggregation | Per cell, per origin, or per group total (errors may offset) |
+| Loss | Any scikit-learn metric |
+
+- The scorer needs the keys at scoring time to aggregate. This is why `X` holds
+  the keys.
+- Absolute errors of the ultimate and of the reserve are identical, because the
+  reserve is the ultimate minus a known value. They only differ for relative
+  errors.
+- In a backtest, "ultimate" means the latest known cumulative value, unless the
+  origin is fully developed.
+- Groups of different scale, e.g. claim numbers and claim amounts, need a
+  relative loss or separate searches.
+
+```python
+from sklearn.metrics import mean_squared_error
+from sklearn.model_selection import GridSearchCV
+
+search = GridSearchCV(
+    rs.ChainLadder(group_by=["company"], smoother=rs.WhittakerHenderson()),
+    {"smoother__lamb": [1e2, 1e4, 1e6], "last_n": [None, 5]},
+    cv=rs.DiagonalSplit(n_splits=3),
+    scoring=rs.make_scorer(mean_squared_error, cells="latest", by=["company"]),
+).fit(X, y)
+```
+
+The splitter and the scorer read the origin and lag columns from `X`, so they
+need the column names again. The default names `origin` and `dev` avoid the
+repetition.
+
+## 12. Other one-step models
+
+Chain ladder is one choice of one-step model. Two levels are distinguished,
+because not every model supports every feature:
+
+| Level | Examples | Supports |
+|---|---|---|
+| **Factor model**: one factor per lag | Chain ladder with any $\alpha$ | Overrides, smoothing, tail, Mack's formulas |
+| **General one-step model** | Any scikit-learn regressor for the link ratio, with the lag and further columns of `X` as features | Recursion; uncertainty by bootstrap |
+
+**Proposal:** a second estimator (working name `LinkRatioRegressor`) that fits any
+scikit-learn regressor on the link frame, with the link ratio as target and
+$w_{i,j} \, C_{i,j-1}^{\alpha}$ as sample weight. It shares data handling, recursion
+and `predict_*` methods with `ChainLadder` through a common base class.
+
+```python
+model = rs.LinkRatioRegressor(
+    make_pipeline(OneHotEncoder(), LinearRegression(fit_intercept=False)),
+    features=["dev"],
+)
+```
+
+- This example reproduces chain ladder exactly. Replacing the one-hot encoding by
+  a spline makes smoothing part of the model instead of a post-processing step.
+- The recursion gives the conditional mean as long as the predicted link ratio
+  does not depend on the previous value or on a feature derived from it.
+  Otherwise the feature itself has to be predicted, which needs simulation, see
+  Delong, Lindholm & Wüthrich (2022).
+- Keeping `ChainLadder` separate means that all of its parameters always work
+  together. No parameter is valid only for some one-step models.
+
+## 13. Other exposure measures
+
+In the exposure view of [§3], chain ladder uses the previous cumulative value,
+and thereby the last diagonal, as exposure. Any other measure of volume can take
+its place: premium, number of policies, or claim numbers.
+
+| Exposure | Method | Prediction |
+|---|---|---|
+| Previous cumulative value | Chain ladder | Recursive, because the exposure of a future cell is itself a prediction |
+| Known column of `X`, e.g. premium | Additive method (incremental loss ratios) | Direct: every future increment is its rate times a known exposure |
+| Prediction of another model, e.g. claim numbers | Frequency-severity ([§14]) | Direct, given the predictions of the first model |
+
+**The exposure is a column of `X`.** This is the main reason why `X` may hold more
+than the keys:
+
+- `predict(X)` receives the exposure of the test rows the usual scikit-learn way.
+- For the methods that create rows, an exposure that is constant per origin is
+  taken from the training data. An exposure that varies by lag has to be
+  supplied for the future cells. The interface for this is *open*.
+
+**Proposal:** the internal functions for estimation and standard errors take the
+exposure as an argument from the first version, with the previous cumulative
+value as the only caller. A public estimator for known exposures (working name
+`ExposureMethod`) follows on the same base class as `ChainLadder`, without a
+redesign.
+
+Bornhuetter-Ferguson and Cape Cod combine a development pattern with an
+exposure-based prior. They build on `factors_` and on this section.
+
+## 14. Several measures
+
+### 14.1 Independent measures
+
+**Independent measures work with `group_by` from the first version.** Claim
+numbers and claim amounts, or paid and incurred claims, are stacked into one
+long frame with a column that names the measure:
+
+```python
+long = df.unpivot(
+    on=["count", "amount"], index=["origin", "dev"], variable_name="measure"
+)
+cl = rs.ChainLadder(group_by=["measure"]).fit(
+    long.select("measure", "origin", "dev"), long["value"]
+)
+```
+
+- Each measure is an independent triangle with its own factors.
+- All groups share the hyperparameters of the estimator. Measures that need
+  different settings need separate estimators.
+- Derived quantities, e.g. the average claim size as ultimate amount divided by
+  ultimate claim number, are computed from the output with a pivot. They have no
+  analytic standard error, because the dependence between the measures is not
+  modelled.
+
+This projects numbers and amounts side by side. Neither projection uses the
+other.
+
+### 14.2 Frequency-severity
+
+A frequency-severity model consists of two models in sequence. The second one
+takes the predictions of the first one as input.
+
+**Step 1: claim numbers.** Any estimator of the package is fitted on the claim
+numbers $N_{i,j}$:
+
+- chain ladder on the triangle of claim numbers, or
+- a model of the claim frequency, i.e. claim numbers with a known volume such as
+  the number of policies as exposure ([§13]).
+
+Its predictions give the claim number of every cell: observed up to the latest
+diagonal, predicted after it.
+
+**Step 2: average claim size, given the claim numbers.** There are two variants.
+They differ in what the origins share:
+
+| Variant | Origins share | An origin's own amounts | Prediction |
+|---|---|---|---|
+| **A. Average claim size per lag** | The level of the average claim size at every lag | Do not enter its prediction | Direct |
+| **B. Development of the average claim size** | Only the development from lag to lag | Set its level | Recursive |
+
+This is the same distinction as between the additive method and chain ladder in
+[§13].
+
+#### Variant A: average claim size per lag
+
+The claim number is the exposure $e_{i,j}$ of the claim amount. With the
+incremental amount $X_{i,j}$, this is the model of [§13]:
+
+$$
+E[X_{i,j} \mid e_{i,j}] = s_j \, e_{i,j}, \qquad
+\hat s_j = \frac{\sum_i w_{i,j} \, e_{i,j}^{\alpha} \, (X_{i,j} / e_{i,j})}{\sum_i w_{i,j} \, e_{i,j}^{\alpha}} .
+$$
+
+- The response $X_{i,j} / e_{i,j}$ is the average claim size of a cell, and $s_j$
+  is the average claim size at lag $j$, the same for all origins.
+- For $\alpha = 1$, $\hat s_j$ is the total amount divided by the total claim
+  number. The claim numbers are the weights, as in a severity model in pricing.
+- The exposure comes from step 1. It is the observed claim number where one
+  exists and the predicted one otherwise.
+- A future amount is predicted directly as $\hat s_j \, \hat e_{i,j}$. No
+  recursion is needed in step 2.
+
+Which claim number serves as exposure is a modelling choice:
+
+| Exposure $e_{i,j}$ | Meaning of $s_j$ | Predicted claim numbers enter |
+|---|---|---|
+| Ultimate claim number of origin $i$ | Amount at lag $j$ per claim of the origin. $\sum_j s_j$ is the average ultimate claim size. | Estimation and prediction: the ultimate claim number is a prediction for every origin that is not fully developed |
+| Claim number of the cell $(i, j)$, e.g. claims closed in the period | Amount per such claim | Prediction only: the training cells have observed claim numbers |
+
+With the ultimate claim number as exposure, the two steps look like this. `df`
+holds the columns `origin`, `dev`, `count` and `amount`, and `ExposureMethod` is
+the working name of the estimator of [§13]:
+
+```python
+keys = ["origin", "dev"]
+
+# Step 1: claim numbers
+numbers = rs.ChainLadder().fit(df.select(keys), df["count"])
+ultimate = numbers.predict_ultimate().select("origin", claims="ultimate")
+
+# Step 2: average claim size, given the predicted claim numbers
+df = df.join(ultimate, on="origin")
+severity = rs.ExposureMethod(exposure="claims").fit(
+    df.select(keys + ["claims"]), df["amount"]
+)
+severity.predict_ultimate()
+```
+
+#### Variant B: development of the average claim size
+
+The cumulative average claim size $S_{i,j} = C_{i,j} / N_{i,j}$ is a triangle of
+its own and is developed with chain ladder:
+
+$$
+E[S_{i,j} \mid S_{i,j-1}] = g_j \, S_{i,j-1}, \qquad
+\hat C_{i,J} = \hat S_{i,J} \, \hat N_{i,J} .
+$$
+
+- Every origin keeps its own level of the average claim size. Only the factors
+  $g_j$ are shared. The prediction starts from the latest observed average claim
+  size of the origin and is recursive.
+- **It is not a special case of variant A.** In terms of amounts, the link ratio
+  of the amounts is $g_j$ times the link ratio of the claim numbers. Variant B
+  is therefore chain ladder on the amounts, corrected for the development of
+  the claim numbers. No choice of a claim number as exposure in variant A gives
+  this model.
+- **It needs claim numbers that develop**, e.g. reported or closed claims. With a
+  number that is constant over the lags, such as the ultimate claim number, the
+  numbers cancel and variant B is plain chain ladder on the amounts.
+- **It needs no new estimator**: chain ladder on the average claim size,
+  multiplied by the predicted claim numbers.
+- The natural weight of a link is the claim number, not the previous average
+  claim size. This is the case of fully explicit weights of [§8]: `alpha=0`
+  with the claim numbers as `sample_weight`.
+
+```python
+numbers = rs.ChainLadder().fit(df.select(keys), df["count"])
+size = rs.ChainLadder(alpha=0).fit(
+    df.select(keys), df["amount"] / df["count"], sample_weight=df["count"]
+)
+ultimate_amount = (
+    numbers.predict_ultimate()
+    .join(size.predict_ultimate(), on="origin", suffix="_size")
+    .select("origin", amount=pl.col("ultimate") * pl.col("ultimate_size"))
+)
+```
+
+In both variants the ultimate amount combines two predictions, so there is no
+analytic standard error for it.
+
+**Proposal: a meta-estimator** `FrequencySeverity(frequency, severity, numbers)`
+wraps both steps for either variant, with `numbers` naming the column of `X` that
+holds the observed claim numbers and `y` holding the amounts. `fit` runs step 1,
+takes the claim number of every cell from it and runs step 2. `predict` chains
+the two models in the same way. It is more than a convenience:
+
+- **Backtests and grid search.** In every fold, step 1 has to be refitted on the
+  training cells of that fold, and the claim numbers of the held-out cells must
+  not be used. Only an estimator that contains both steps can guarantee this.
+  Its nested parameters, e.g. `frequency__last_n`, can be tuned.
+- **Uncertainty.** A bootstrap of the meta-estimator resamples both steps and so
+  gives the uncertainty of the amounts that the single steps cannot give.
+- **Future cells.** It supplies the exposure of the cells that the `predict_*`
+  methods create, also when the exposure varies by lag.
+
+For variant A, the meta-estimator needs the estimator for known exposures and
+comes after it.
+
+### 14.3 IBNR-RBNS
+
+IBNR-RBNS models split the reserve into claims that are reported but not
+settled and claims that are not yet reported. They need a second view of the
+data, e.g. triangles by reporting period, or claim numbers next to payments as
+in the double chain ladder of Martínez-Miranda, Nielsen & Verrall (2012). In
+long format these are further frames or groups. The same two tools apply:
+`group_by` for the independent parts and exposure columns for the dependent
+ones. The detailed design is *open*.
+
+## 15. Diagnostics
+
+**Principle: frames first, plots second.** Every diagnostic is a tidy polars
+frame that is available from the fitted model or from a helper function. Plot
+functions are a thin layer on these frames, and the plotting library is an
+optional dependency. Users can therefore always plot with their own tools.
+
+| Diagnostic | Frame | Needs a fitted model |
+|---|---|---|
+| Triangle, link ratios per lag | `to_wide`, `link_ratios` | No |
+| Factors: raw, smoothed, final | `factors_` | Yes |
+| Link ratios against the fitted factor | `links_`, `factors_` | Yes |
+| Standardised residuals by origin, lag and calendar period | `links_` | Yes |
+| Development with prediction bands | `predict_development(return_std=True)` | Yes |
+| Actual versus expected on held-out diagonals | `backtest(estimator, X, y, cv)` | No |
+
+- **Residual plots check the model assumptions**: a trend by calendar period or by
+  origin contradicts the chain ladder model. Formal tests can be added later.
+- **`backtest` replaces `cross_val_predict`**, which does not work with diagonal
+  splits. It refits the estimator per fold and returns one row per held-out
+  cell with keys, fold, actual value and prediction. Unlike `cross_val_predict`
+  it allows a cell to be predicted in several folds, i.e. from several
+  valuation dates. It is not needed for the first version.
+- Diagnostics that need no model are helper functions ([§17]). The others take
+  the fitted estimator as argument.
+
+**Prior art: model-diagnostics.** The package
+[model-diagnostics](https://github.com/lorentzenchr/model-diagnostics) by the
+same author follows the same principle and is the reference to learn from:
+
+| Design element of model-diagnostics | Relevance here |
+|---|---|
+| Pairs of functions: `compute_*` returns a polars frame, `plot_*` draws it | The same split as "frames first, plots second". Here most frames already exist as fitted attributes and `predict_*` methods. |
+| Plain `plot_*` functions with an `ax` argument, no display classes | Candidate for the plot API |
+| Backend selected globally with `set_config(plot_backend=...)` or `config_context`; a plot returns matplotlib axes or a plotly figure | Candidate; the return type depends on global state |
+| matplotlib is a required dependency, plotly an optional one | Here the proposal is that no plotting library is required |
+| Inputs are arrays (`y_obs`, `y_pred`, `feature`, `weights`) | Here the inputs are a fitted estimator or a frame with named columns |
+
+Which of these elements worked well and which did not is *open* and decides the
+two questions below.
+
+*Open:* the plotting library (matplotlib, plotly, or both) and the style of the
+plot API (plain functions, or display classes with `from_estimator` as in
+scikit-learn).
+
+## 16. Persistence
+
+The fitted state of `ChainLadder` consists of parameters and a few tables. This
+is kept as a rule for all estimators of the package:
+
+**Fitted attributes are only scalars, strings and polars frames.** No callables
+and no package-specific classes. This keeps every option below available.
+
+| Option | Assessment for this package |
+|---|---|
+| pickle, joblib | Works for free with `BaseEstimator`. Executes arbitrary code on loading, so it does not meet requirement 14. |
+| skops | Loads only types that are explicitly trusted. In the prototype, skops 0.16 round-tripped a fitted estimator after trusting the estimator class and the polars frame type; loading the frames is then delegated to polars. The natural choice for estimators that wrap arbitrary scikit-learn regressors ([§12]). |
+| safetensors | Stores numeric arrays with string metadata. The state here is tables with keys of mixed types, so every frame would have to be encoded by hand. Poor fit. |
+| msgspec | Typed and validated encoding of the parameters to JSON or MessagePack. The frames still need a table format, so it only covers the parameters. These are a handful of scalars and strings, which Python's `json` module can write and read, and which the constructors validate on loading. Its strengths, speed and schema validation, add little here, at the price of one more dependency. |
+| JSON plus Parquet | Parameters and class name as JSON, every frame as Parquet, in one directory or archive. Data only, no new dependency, and the factors stay readable for other tools and for auditors. The package has to maintain the format and its versions. |
+
+**Proposal:** keep the rule above now and choose the format after the first
+release. The outcome also depends on whether a human-readable format is required or not. Only skops was tried in the prototype.
+
+A persisted model contains the training triangle.
+
+## 17. Helper functions
+
+| Function | Purpose |
+|---|---|
+| `validate_triangle(df, ...)` | Raise early on duplicate cells, nulls, non-integer or non-consecutive lags |
+| `to_wide(df, ...)` / `to_long(df, ...)` | Display as a triangle, and read triangles from spreadsheets |
+| `link_ratios(df, ...)` | Add previous value and link ratio per row |
+| `to_cumulative(df, ...)` / `to_incremental(df, ...)` | Convert between incremental and cumulative claims |
+| `development_lag(...)`, `calendar_period(...)` | Derive integer lags and calendar positions from date columns |
+| `aggregate_claims(df, ...)` | Aggregate individual claim transactions to a long triangle |
+| `datasets.load_*()` | Reference triangles from the literature |
+
+`fit` runs the same validation as `validate_triangle`.
+
+## 18. Granularity and groups
+
+**The model needs no calendar.** Fitting and recursion only need the previous cell
+of the same origin, and the latest diagonal is the maximum observed lag per
+origin. Mixed granularity therefore works by construction.
+
+Contract for the key columns:
+
+- `dev` is an integer development lag, counted in development periods. Within an
+  origin the lags are consecutive; gaps are an error. The first lag may be 0 or
+  1, and origins may start at different lags.
+- `origin` is an integer index of the origin period, e.g. the accident year.
+  Dates are converted at the boundary with helper functions.
+- `origin_length` is the number of development periods per origin period: 1 for
+  annual origins with annual development, 4 for annual origins with quarterly
+  development.
+
+Only three features need the calendar position of a cell: `last_n`,
+`predict_cashflow` and `DiagonalSplit`. It is defined as
+`origin * origin_length + dev - first_dev`, in units of development periods.
+
+**Groups.** `group_by` names the columns that identify independent triangles, e.g.
+company, line of business or measure ([§14]). Factors are estimated per group,
+in one polars query for all groups. All output frames carry the group columns.
+
+**Edge cases** fail loudly instead of being repaired silently:
+
+- a previous value of zero, or a negative one where $\alpha$ is not an integer:
+  error that names the cells, unless their weight is 0;
+- a lag without any link with positive weight: no factor, and an error when a
+  prediction needs it;
+- an origin in `X` at prediction time that was not in the training data: error.
+
+## 19. Dependencies
+
+| Package | Lower bound | Needed for |
+|---|---|---|
+| polars | 2.0 | Everything |
+| scipy | 1.18 | `scipy.signal.whittaker_henderson`, distributions for the bootstrap |
+| scikit-learn | 1.10 | `BaseEstimator`, `clone`, model selection |
+| numpy | to be set | Arrays returned by `predict` |
+| Plotting library | optional | Plots, see [§15] |
+
+## 20. Open questions
+
+1. **`fit(X, y)` or `fit(df)`?** Proposed: `fit(X, y)`, see [§5].
+2. **Hard scikit-learn dependency.** Proposed: yes, see [§5].
+3. **`group_by` in the first version.** Proposed: yes. It is cheap for chain ladder,
+   hard to retrofit, and it covers several measures ([§14]).
+4. **Order of the extensions.** Proposed: chain ladder with Mack, overrides, tail,
+   smoothing and model selection first. Then bootstrap, general one-step models
+   ([§12]) and known exposures ([§13]), in an order still to be set.
+5. **Bootstrap.** Proposed: a meta-estimator for the full predictive
+   distribution, see [§9].
+6. **Date-typed origins.** Proposed: integers in the core and helpers at the
+   boundary. Accepting dates directly is more convenient but needs a second
+   parameter for the period length.
+7. **Exposure of future cells** when it varies by lag, see [§13].
+8. **IBNR-RBNS models**, see [§14].
+9. **Plotting library and plot API**, see [§15].
+10. **Persistence format**, see [§16].
+
+## 21. Out of scope for now
+
+- Joint models of several measures, e.g. Munich chain ladder for paid and
+  incurred claims.
+- One-year risk (Merz-Wüthrich).
+- Dependence between triangles, and therefore standard errors of totals across
+  groups.
+- Individual claims reserving. The package starts from aggregated cells.
+
+## References
+
+- Balona, C., Richman, R. (2020). The actuary and IBNR techniques: a machine
+  learning approach. SSRN working paper.
+- Delong, Ł., Lindholm, M., Wüthrich, M. V. (2022). Collective reserving using
+  individual claims data. *Scandinavian Actuarial Journal* 2022(1), 1-28.
+- England, P. D., Verrall, R. J. (2006). Predictive distributions of outstanding
+  liabilities in general insurance. *Annals of Actuarial Science* 1(2), 221-270.
+- Lorentzen, C. (2026). [When chain-ladder factors misbehave: smoothing reserves
+  with polars and Whittaker-Henderson](https://lorentzen.ch/index.php/2026/09/21/when-chain-ladder-factors-misbehave-smoothing-reserves-with-polars-and-whittaker-henderson/).
+- Mack, T. (1993). Distribution-free calculation of the standard error of chain
+  ladder reserve estimates. *ASTIN Bulletin* 23(2), 213-225.
+- Mack, T. (1999). The standard error of chain ladder reserve estimates: recursive
+  calculation and inclusion of a tail factor. *ASTIN Bulletin* 29(2), 361-366.
+- Martínez-Miranda, M. D., Nielsen, J. P., Verrall, R. (2012). Double chain
+  ladder. *ASTIN Bulletin* 42(1), 59-76.
+
+[§3]: #3-the-model
+[§4]: #4-data-container
+[§5]: #5-the-estimator-contract
+[§6]: #6-model-composition
+[§7]: #7-prediction
+[§8]: #8-selection-weights-and-overrides
+[§9]: #9-uncertainty
+[§10]: #10-smoothing-and-tail
+[§11]: #11-model-selection
+[§12]: #12-other-one-step-models
+[§13]: #13-other-exposure-measures
+[§14]: #14-several-measures
+[§15]: #15-diagnostics
+[§16]: #16-persistence
+[§17]: #17-helper-functions
+[§18]: #18-granularity-and-groups
+[§19]: #19-dependencies
+[§20]: #20-open-questions
