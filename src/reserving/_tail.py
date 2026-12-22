@@ -19,7 +19,7 @@ class Tail(BaseEstimator):
     ----------
     factor : float or curve
         The tail factor, or a curve that estimates it from the development
-        factors, e.g. :class:`ExponentialDecay`.
+        factors, e.g. [`ExponentialDecay`][reserving.ExponentialDecay].
     se : float or None, default=None
         Standard error of the tail factor, i.e. its estimation error. Zero
         declares the factor as known.

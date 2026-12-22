@@ -1,0 +1,67 @@
+site_name: reserving
+site_description: Reserving methods for non-life insurance
+repo_url: https://github.com/lorentzenchr/reserving
+repo_name: lorentzenchr/reserving
+edit_uri: ""
+
+nav:
+  - Home: index.md
+  - User guide: user_guide.md
+  - API reference: api.md
+  - API design: api_design.md
+
+theme:
+  name: material
+  features:
+    - content.code.copy
+    - navigation.top
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+plugins:
+  - search
+  # Runs the code blocks of the user guide and inserts their output.
+  - markdown-exec
+  - mkdocstrings:
+      handlers:
+        python:
+          options:
+            docstring_style: numpy
+            docstring_section_style: table
+            heading_level: 2
+            members_order: source
+            merge_init_into_class: true
+            show_bases: false
+            show_root_heading: true
+            show_root_full_path: false
+            show_signature_annotations: false
+            show_source: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js
+
+watch:
+  - src/reserving

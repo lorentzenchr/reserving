@@ -24,29 +24,29 @@ from reserving._utils import describe_rows
 class ChainLadder(BaseDevelopmentEstimator):
     r"""Chain ladder with the standard errors of Mack.
 
-    Chain ladder predicts the cumulative claims :math:`C_{i,j}` of origin period
-    :math:`i` at development lag :math:`j` from the previous lag,
+    Chain ladder predicts the cumulative claims $C_{i,j}$ of origin period
+    $i$ at development lag $j$ from the previous lag,
 
-    .. math::
+    $$
+    E[C_{i,j} \mid C_{i,j-1}] = f_j \, C_{i,j-1}, \qquad
+    \operatorname{Var}[C_{i,j} \mid C_{i,j-1}]
+    = \frac{\sigma_j^2 \, C_{i,j-1}^{2-\alpha}}{w_{i,j}} .
+    $$
 
-        E[C_{i,j} \mid C_{i,j-1}] = f_j \, C_{i,j-1}, \qquad
-        \operatorname{Var}[C_{i,j} \mid C_{i,j-1}]
-        = \frac{\sigma_j^2 \, C_{i,j-1}^{2-\alpha}}{w_{i,j}} .
+    The development factors $f_j$ are estimated by weighted least squares
+    from the link ratios $F_{i,j} = C_{i,j} / C_{i,j-1}$,
 
-    The development factors :math:`f_j` are estimated by weighted least squares
-    from the link ratios :math:`F_{i,j} = C_{i,j} / C_{i,j-1}`,
-
-    .. math::
-
-        \hat f_j = \frac{\sum_i w_{i,j} \, C_{i,j-1}^{\alpha} \, F_{i,j}}
-        {\sum_i w_{i,j} \, C_{i,j-1}^{\alpha}} .
+    $$
+    \hat f_j = \frac{\sum_i w_{i,j} \, C_{i,j-1}^{\alpha} \, F_{i,j}}
+    {\sum_i w_{i,j} \, C_{i,j-1}^{\alpha}} .
+    $$
 
     Future cells are predicted by applying the factors recursively to the
     latest observed cell of every origin period. Standard errors of prediction
     follow Mack (1993, 1999).
 
-    Note that the factor :math:`f_j` develops lag :math:`j-1` *to* lag
-    :math:`j`. Everything on a row of the data refers to the step into that
+    Note that the factor $f_j$ develops lag $j-1$ *to* lag
+    $j$. Everything on a row of the data refers to the step into that
     cell.
 
     Parameters
@@ -77,7 +77,8 @@ class ChainLadder(BaseDevelopmentEstimator):
         development periods. None uses all. The latest diagonal is determined
         per group.
     smoother : smoother or None, default=None
-        Smoother of the estimated factors, e.g. :class:`WhittakerHenderson`.
+        Smoother of the estimated factors, e.g.
+        [`WhittakerHenderson`][reserving.WhittakerHenderson].
     factors : polars.DataFrame or None, default=None
         Factors that replace the estimated or smoothed ones, e.g. selected by
         judgement or estimated on other data. The frame needs the development
@@ -89,7 +90,7 @@ class ChainLadder(BaseDevelopmentEstimator):
         attribute `factors_` of a fitted estimator has the required format.
     tail : float, Tail or None, default=None
         Tail factor for the development beyond the last lag, either as number
-        or as :class:`Tail`, which can also carry its uncertainty.
+        or as [`Tail`][reserving.Tail], which can also carry its uncertainty.
 
     Attributes
     ----------
@@ -99,11 +100,11 @@ class ChainLadder(BaseDevelopmentEstimator):
 
         - the group columns and the lag column,
         - `n_links`: number of links with positive weight,
-        - `volume`: :math:`\sum_i w_{i,j} C_{i,j-1}^{\alpha}`,
+        - `volume`: $\sum_i w_{i,j} C_{i,j-1}^{\alpha}$,
         - `f_raw`: estimated factor,
         - `f_smooth`: smoothed factor, null if not smoothed,
         - `f`: final factor used for prediction,
-        - `sigma`: estimate of :math:`\sigma_j`,
+        - `sigma`: estimate of $\sigma_j$,
         - `se`: standard error of the factor,
         - `source`: where `f` comes from, one of "estimated", "smoothed",
           "override", "tail".
@@ -115,8 +116,8 @@ class ChainLadder(BaseDevelopmentEstimator):
         - `link_ratio`: value divided by `previous`,
         - `weight`: weight of the link in the estimation, after `last_n`,
         - `residual`: standardised residual
-          :math:`(F_{i,j} - \hat f_j) \sqrt{w_{i,j} C_{i,j-1}^{\alpha}} /
-          \hat\sigma_j` with respect to the estimated factor `f_raw`.
+          $(F_{i,j} - \hat f_j) \sqrt{w_{i,j} C_{i,j-1}^{\alpha}} /
+          \hat\sigma_j$ with respect to the estimated factor `f_raw`.
     cells_ : polars.DataFrame
         The training cells with the key columns and `value`.
     latest_ : polars.DataFrame
@@ -131,11 +132,11 @@ class ChainLadder(BaseDevelopmentEstimator):
 
     Notes
     -----
-    Standard errors need :math:`\sigma_j` and the standard error of
-    :math:`\hat f_j` for every lag. Where the data cannot provide them, the
+    Standard errors need $\sigma_j$ and the standard error of
+    $\hat f_j$ for every lag. Where the data cannot provide them, the
     following holds:
 
-    - For a lag with a single link, :math:`\sigma_j` is extrapolated from the two
+    - For a lag with a single link, $\sigma_j$ is extrapolated from the two
       preceding lags by the rule of Mack (1993).
     - A smoothed factor keeps `sigma` and `se` of the estimated factor. This is
       an approximation.

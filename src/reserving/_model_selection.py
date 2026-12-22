@@ -22,7 +22,7 @@ class DiagonalSplit:
     the following `test_size` diagonals. The last split tests on the latest
     diagonals of the data. It is a time series split along the calendar time of
     a triangle and can be passed as `cv` to scikit-learn tools such as
-    :class:`~sklearn.model_selection.GridSearchCV`.
+    `sklearn.model_selection.GridSearchCV`.
 
     A test set only contains cells that a model fitted on the training set can
     predict:
@@ -61,7 +61,7 @@ class DiagonalSplit:
     triangle is noisy. Cross-validation is most convincing across many groups.
 
     The test sets do not partition the data. Tools that require this, such as
-    :func:`~sklearn.model_selection.cross_val_predict`, cannot be used.
+    `sklearn.model_selection.cross_val_predict`, cannot be used.
 
     Examples
     --------
@@ -336,7 +336,7 @@ def make_scorer(
     """Make a scorer for predictions of cells of a triangle.
 
     The returned scorer can be passed as `scoring` to scikit-learn tools such as
-    :class:`~sklearn.model_selection.GridSearchCV`. It compares the predictions
+    `sklearn.model_selection.GridSearchCV`. It compares the predictions
     of an estimator for the test cells with their actual values. Different
     notions of prediction error are obtained by combining four choices: which
     cells are compared, on which scale, at which level of aggregation, and with

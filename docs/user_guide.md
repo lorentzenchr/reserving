@@ -1,0 +1,415 @@
+# User guide
+
+This guide walks through the package with the two triangles of Mack (1993). All
+code blocks are run when the documentation is built, so the output shown is the
+real output.
+
+```python exec="1" session="guide"
+import polars as pl
+
+pl.Config.set_tbl_width_chars(110)
+pl.Config.set_tbl_cols(-1)
+pl.Config.set_tbl_rows(12)
+pl.Config.set_float_precision(4)
+```
+
+## Triangles are long frames
+
+A triangle is a polars `DataFrame` with one row per cell. A cell is identified by
+its origin period and its development lag, both integers.
+
+```python exec="1" source="above" result="text" session="guide"
+import polars as pl
+import reserving as rs
+from reserving.datasets import load_taylor_ashe
+
+df = load_taylor_ashe()
+print(df.head(4))
+```
+
+The familiar wide form is one function call away, and so is the way back.
+
+```python exec="1" source="above" result="text" session="guide"
+wide = rs.to_wide(df.with_columns(pl.col("claims") / 1000), "claims")
+print(wide.select("origin", "1", "2", "3", "9", "10"))
+```
+
+```python exec="1" source="above" result="text" session="guide"
+print(rs.to_long(wide, value="claims").equals(df.with_columns(pl.col("claims") / 1000)))
+```
+
+The rules for a valid triangle are few:
+
+- The origin period and the development lag are integers. Dates have to be
+  converted first, e.g. an accident date to its year, and a valuation date to the
+  number of periods since the start of the origin period.
+- Every cell appears once.
+- Within an origin period, the lags are consecutive. They may start at any
+  number.
+
+`rs.validate_triangle` checks them and names the offending cells. The estimators
+run the same check in `fit`.
+
+```python exec="1" source="above" result="text" session="guide"
+broken = df.filter(~((pl.col("origin") == 3) & (pl.col("dev") == 4)))
+try:
+    rs.validate_triangle(broken, value="claims")
+except ValueError as error:
+    print(error)
+```
+
+The other helpers are `rs.to_cumulative`, `rs.to_incremental` and
+`rs.link_ratios`.
+
+## Chain ladder
+
+`ChainLadder` is a scikit-learn estimator. `X` holds the key columns of the cells
+and `y` their cumulative claims.
+
+```python exec="1" source="above" result="text" session="guide"
+X, y = df.select("origin", "dev"), df["claims"]
+cl = rs.ChainLadder().fit(X, y)
+print(cl.factors_)
+```
+
+`factors_` has one row per development lag:
+
+- `f` is the development factor that is used for prediction. **The factor of a lag
+  develops the previous lag to this lag**: the row `dev = 2` holds the factor from
+  lag 1 to lag 2.
+- `n_links` and `volume` tell how much data the factor rests on.
+- `f_raw` and `f_smooth` are the factor as estimated and as smoothed, and `source`
+  says where `f` comes from. Here, nothing was changed.
+- `sigma` and `se` are the two ingredients of the standard errors of Mack: the
+  variability of the link ratios and the standard error of the factor.
+
+### Ultimates and reserves
+
+```python exec="1" source="above" result="text" session="guide"
+print(cl.predict_ultimate(return_std=True))
+```
+
+`std` is the standard error of prediction of Mack (1993). It is the same for the
+ultimate and for the reserve. For the total over all origin periods, the standard
+errors do not simply add up, because all origin periods share the same estimated
+factors:
+
+```python exec="1" source="above" result="text" session="guide"
+print(cl.predict_ultimate(total=True, return_std=True))
+```
+
+### The completed triangle
+
+`predict_development` returns every cell up to the end of development, observed
+or predicted, with its increment and its calendar period.
+
+```python exec="1" source="above" result="text" session="guide"
+development = cl.predict_development(return_std=True)
+print(development.filter(pl.col("origin") == 8))
+```
+
+```python exec="1" source="above" result="text" session="guide"
+in_thousands = development.with_columns(
+    (pl.col("cumulative") / 1000).round().cast(pl.Int64)
+)
+print(rs.to_wide(in_thousands, "cumulative"))
+```
+
+### Cash flows
+
+The future payments per calendar period are the predicted increments, summed
+along the diagonals.
+
+```python exec="1" source="above" result="text" session="guide"
+print(cl.predict_cashflow().head(4))
+```
+
+### Single cells
+
+`predict` follows the convention of scikit-learn: one value per row of `X`. It
+returns the observed value for a cell of the training data and the prediction for
+a later cell.
+
+```python exec="1" source="above" result="text" session="guide"
+cells = pl.DataFrame({"origin": [8, 8, 8], "dev": [3, 4, 10]})
+y_pred, y_std = cl.predict(cells, return_std=True)
+print(cells.with_columns(prediction=y_pred, std=y_std))
+```
+
+## Which data enters the factors
+
+Three parameters control the estimation. None of them changes the data: all cells
+are still used as the starting point of the projection.
+
+| Parameter | Effect |
+|---|---|
+| `alpha` | How the link ratios are averaged: `1` volume-weighted (default), `0` simple average, `2` least squares regression through the origin |
+| `last_n` | Use only the link ratios on the latest `n` diagonals |
+| `sample_weight` in `fit` | Weight per link ratio; `0` excludes it |
+
+```python exec="1" source="above" result="text" session="guide"
+for params in ({}, {"last_n": 5}, {"alpha": 0}):
+    total = (
+        rs.ChainLadder(**params).fit(X, y).predict_ultimate(total=True, return_std=True)
+    )
+    print(params, total.select(pl.col("reserve", "std").round(0)).row(0))
+```
+
+### Excluding single link ratios
+
+`links_` lists every link ratio with its standardised residual. Large residuals
+point to link ratios that deserve a second look.
+
+```python exec="1" source="above" result="text" session="guide"
+print(cl.links_.sort(pl.col("residual").abs(), descending=True).head(3))
+```
+
+A weight belongs to the cell that the link leads *into*. To exclude the link ratio
+of origin period 4 from lag 3 to lag 4, give the cell (4, 4) a weight of zero. The
+cell itself stays in the data.
+
+```python exec="1" source="above" result="text" session="guide"
+weight = X.select(
+    pl.when((pl.col("origin") == 4) & (pl.col("dev") == 4)).then(0.0).otherwise(1.0)
+).to_series()
+excluded = rs.ChainLadder().fit(X, y, sample_weight=weight)
+print(excluded.factors_.filter(pl.col("dev") == 4).select("dev", "n_links", "f"))
+```
+
+Because the weight is a column of your data, it stays with its cell when the
+triangle grows by the next diagonal.
+
+## Smoothing
+
+Late development factors rest on few link ratios and are noisy. A smoother
+replaces the estimated factors by a smooth curve. `WhittakerHenderson` assumes no
+functional form; by default it chooses the amount of smoothing itself and weights
+every factor with its volume.
+
+```python exec="1" source="above" result="text" session="guide"
+smooth = rs.ChainLadder(smoother=rs.WhittakerHenderson(start_dev=4)).fit(X, y)
+print(smooth.factors_.select("dev", "f_raw", "f_smooth", "f", "source"))
+```
+
+The first factors are much larger than the rest and usually well estimated, so
+`start_dev=4` leaves them as they are. Smoothed factors keep `sigma` and `se` of
+the estimated factors, which is an approximation.
+
+## Tail factor
+
+The second triangle of Mack (1993) is not fully developed after 9 years. Mack
+(1999) adds a tail factor of 1.05 and sets its uncertainty by judgement.
+
+```python exec="1" source="above" result="text" session="guide"
+from reserving.datasets import load_mortgage
+
+mortgage = load_mortgage()
+tail = rs.Tail(1.05, se=0.02, sigma=71.0)
+with_tail = rs.ChainLadder(tail=tail).fit(
+    mortgage.select("origin", "dev"), mortgage["claims"]
+)
+print(with_tail.factors_.select("dev", "f", "sigma", "se", "source").tail(3))
+```
+
+The tail is one more development step. Even the oldest origin period now has a
+reserve and a standard error:
+
+```python exec="1" source="above" result="text" session="guide"
+print(with_tail.predict_ultimate(return_std=True).head(3))
+```
+
+```python exec="1" source="above" result="text" session="guide"
+print(with_tail.predict_ultimate(total=True, return_std=True))
+```
+
+These are the numbers of Table 2 of Mack (1999). Without `se` and `sigma`, the
+predictions are the same, but standard errors are refused, since there is no data
+to estimate the uncertainty of a tail.
+
+A tail factor can also be extrapolated from the factors by a curve:
+`rs.Tail(rs.ExponentialDecay(start_dev=4))`.
+
+## Overriding factors
+
+Factors selected by judgement, a market pattern, or the factors of another model
+are passed as a frame with the columns `dev` and `f`. They replace the estimated
+ones; the estimates stay visible in `f_raw`.
+
+```python exec="1" source="above" result="text" session="guide"
+selected = pl.DataFrame({"dev": [9, 10], "f": [1.06, 1.03]})
+manual = rs.ChainLadder(factors=selected).fit(X, y)
+print(manual.factors_.select("dev", "f_raw", "f", "source").tail(3))
+```
+
+The `factors_` of a fitted model has the right format. This applies the pattern
+of the full triangle to a young portfolio with three diagonals:
+
+```python exec="1" source="above" result="text" session="guide"
+young = df.filter(pl.col("origin") >= 8)
+applied = rs.ChainLadder(factors=cl.factors_).fit(
+    young.select("origin", "dev"), young["claims"]
+)
+print(applied.predict_ultimate(return_std=True))
+```
+
+The steps are always applied in the same order: estimate, smooth, override, tail.
+
+## Many triangles at once
+
+Several triangles are stacked in one frame and told apart by one or more group
+columns. Every group gets its own factors; nothing is shared.
+
+```python exec="1" source="above" result="text" session="guide"
+both = pl.concat(
+    [
+        df.select(pl.lit("motor").alias("lob"), pl.all()),
+        mortgage.select(pl.lit("mortgage").alias("lob"), pl.all()),
+    ]
+)
+grouped = rs.ChainLadder(group_by="lob").fit(both.drop("claims"), both["claims"])
+print(grouped.predict_ultimate(total=True, return_std=True))
+```
+
+All outputs carry the group columns, e.g. `grouped.factors_` has one row per line
+of business and lag. Triangles of different size are fine.
+
+The same mechanism handles several measures of one portfolio, such as paid and
+incurred claims, or claim numbers and claim amounts: put the measure into a column
+and add it to `group_by`.
+
+## Claim numbers and average claim sizes
+
+A frequency-severity approach combines two models. One way that needs nothing but
+`ChainLadder`: develop the claim numbers, develop the average claim size, and
+multiply the two ultimates. For the average claim size, the natural weight of a
+link ratio is the claim number, not the previous average: `alpha=0` switches the
+volume weighting off, and `sample_weight` supplies the claim numbers.
+
+The data sets have no claim numbers, so this example invents some.
+
+```python exec="1" source="above" result="text" session="guide"
+import numpy as np
+
+rng = np.random.default_rng(0)
+reported = np.array([0.55, 0.80, 0.90, 0.95, 0.97, 0.98, 0.99, 0.995, 0.998, 1.0])
+ultimate_count = rng.integers(900, 1200, size=10)
+count = [
+    float(round(ultimate_count[i - 1] * reported[j - 1] * rng.uniform(0.97, 1.03)))
+    for i, j in X.iter_rows()
+]
+data = df.with_columns(count=pl.Series(count))
+
+numbers = rs.ChainLadder().fit(X, data["count"])
+size = rs.ChainLadder(alpha=0).fit(
+    X, data["claims"] / data["count"], sample_weight=data["count"]
+)
+combined = (
+    numbers.predict_ultimate()
+    .join(size.predict_ultimate(), on="origin", suffix="_size")
+    .select(
+        "origin",
+        count="ultimate",
+        size="ultimate_size",
+        amount=pl.col("ultimate") * pl.col("ultimate_size"),
+    )
+)
+print(combined.tail(4))
+```
+
+The product of two predictions has no analytic standard error.
+
+## Other period lengths
+
+If origin periods and development periods have different lengths, e.g. accident
+years with quarterly development, set `origin_length` to the number of
+development periods per origin period, here 4. It tells the model which cells are
+on the same diagonal. This matters for `last_n` and for the calendar period of the
+cash flows.
+
+```python exec="1" source="above" result="text" session="guide"
+rows = []
+for year in range(3):  # 3 accident years, observed for 12, 8 and 4 quarters
+    cumulative = 0.0
+    for quarter in range(12 - 4 * year):
+        cumulative += 100 * 0.8**quarter * rng.uniform(0.9, 1.1)
+        rows.append((year, quarter, cumulative))
+quarterly = pl.DataFrame(rows, schema=["origin", "dev", "claims"], orient="row")
+
+by_quarter = rs.ChainLadder(origin_length=4, last_n=4)
+by_quarter.fit(quarterly.select("origin", "dev"), quarterly["claims"])
+print(by_quarter.predict_cashflow().head(3))
+```
+
+Calendar period 12 is the first quarter after the latest diagonal.
+
+## Model selection
+
+Is the simple average better than the volume-weighted one? Should the factors be
+smoothed? A backtest answers such questions with data: fit on the triangle as it
+was some diagonals ago and compare the predictions with what happened since.
+
+`DiagonalSplit` produces these splits, `make_scorer` defines the prediction
+error, and `GridSearchCV` of scikit-learn does the rest.
+
+```python exec="1" source="above" result="text" session="guide"
+from sklearn.metrics import mean_absolute_percentage_error
+from sklearn.model_selection import GridSearchCV
+
+search = GridSearchCV(
+    rs.ChainLadder(group_by="lob"),
+    param_grid={
+        "alpha": [0, 1, 2],
+        "last_n": [None, 5],
+        "smoother": [None, rs.WhittakerHenderson()],
+    },
+    cv=rs.DiagonalSplit(n_splits=3, group_by="lob"),
+    scoring=rs.make_scorer(
+        mean_absolute_percentage_error, cells="latest", group_by="lob"
+    ),
+)
+search.fit(both.drop("claims"), both["claims"])
+
+results = pl.DataFrame(search.cv_results_["params"], strict=False).with_columns(
+    smoother=pl.col("smoother").is_not_null(),
+    score=pl.Series(search.cv_results_["mean_test_score"]),
+)
+print(results.sort("score", descending=True).head(5))
+```
+
+scikit-learn maximises scores, so the scorer returns the negative error: the best
+model is at the top. `search.best_estimator_` is that model, refitted on all data.
+
+The scorer offers several notions of error:
+
+| Argument | Choices |
+|---|---|
+| `cells` | `"all"` test cells, or only the `"latest"` cell of every origin period, the best available proxy of the ultimate |
+| `scale` | `"cumulative"` claims or `"incremental"` claims |
+| `by` | Compare cell by cell (default), or sum first, e.g. `by=["origin"]` or `by=[]` for the total |
+
+!!! note "Read backtests with care"
+
+    A backtest uses truncated triangles, and a single triangle gives few test
+    cells. The scores above differ by little and rest on two triangles. Model
+    selection becomes convincing with many groups, not with many parameter values.
+
+## Saving a model
+
+A fitted `ChainLadder` holds only polars frames and plain parameters. It can be
+pickled, with the usual caveat that a pickle should only be loaded with the same
+versions of the packages. The fitted model contains the training cells.
+
+```python exec="1" source="above" result="text" session="guide"
+import pickle
+
+restored = pickle.loads(pickle.dumps(cl))
+print(restored.predict_ultimate(total=True).equals(cl.predict_ultimate(total=True)))
+```
+
+## References
+
+- Mack, T. (1993). Distribution-free calculation of the standard error of chain
+  ladder reserve estimates. ASTIN Bulletin 23(2), 213-225.
+- Mack, T. (1999). The standard error of chain ladder reserve estimates:
+  recursive calculation and inclusion of a tail factor. ASTIN Bulletin 29(2),
+  361-366.

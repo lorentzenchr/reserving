@@ -26,6 +26,18 @@ jobs:
           cache: true
       - run: pixi run check
 
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@v0.11.4
+        with:
+          cache: true
+      - run: pixi run docs-build
+
   test:
     name: Test ${{ matrix.environment }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

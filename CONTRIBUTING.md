@@ -22,6 +22,8 @@ uses the right environment and installs or updates it first if needed.
 | `pixi run test-cov` | Run the tests with a coverage report |
 | `pixi run fix` | Apply all automatic fixes (ruff lint fixes, then ruff format) |
 | `pixi run check` | Check formatting, lint and types without changing files, as CI does |
+| `pixi run docs` | Serve the documentation at <http://127.0.0.1:8000> with live reload |
+| `pixi run docs-build` | Build the documentation into `site/`, fail on warnings, as CI does |
 | `pixi run build` | Build sdist and wheel into `dist/` and validate them |
 | `pixi run version` | Print the package version |
 | `pixi run lab` | Start JupyterLab |
@@ -29,7 +31,7 @@ uses the right environment and installs or updates it first if needed.
 | `pixi shell` | Open a shell with the default environment activated |
 
 Extra arguments are passed on to the underlying tool, for example
-`pixi run test -k mack -x` or `pixi run lint src/reserving/data`.
+`pixi run test -k mack -x` or `pixi run lint src/reserving/tests`.
 
 Before pushing, run:
 
@@ -43,9 +45,9 @@ pixi run test
 
 | Environment | Python | Contains | Purpose |
 |---|---|---|---|
-| `default` | newest | tests, ruff, mypy, build tools | Day-to-day development |
+| `default` | newest | tests, ruff, mypy, build tools, mkdocs | Day-to-day development |
 | `jupyter` | newest | `default` plus JupyterLab, matplotlib, plotly | Notebooks |
-| `py312-min` | 3.12 | tests, oldest supported numpy and polars | Test matrix |
+| `py312-min` | 3.12 | tests, oldest supported versions of all dependencies | Test matrix |
 | `py313` | 3.13 | tests | Test matrix |
 | `py314` | 3.14 | tests | Test matrix |
 | `py315` | 3.15 | tests | Test matrix |
@@ -59,6 +61,62 @@ pixi list -e py312-min
 
 In VS Code, select `.pixi/envs/default/bin/python` as the Python interpreter, or
 `.pixi/envs/jupyter/bin/python` for notebooks.
+
+## Code layout
+
+| Module | Content |
+|---|---|
+| `_keys.py`, `_utils.py`, `_validation.py` | Names of the key columns, small polars helpers, input validation |
+| `_triangle.py` | Public helper functions for long frames |
+| `_factors.py` | Estimation of rates per exposure; knows nothing about chain ladder |
+| `_projection.py` | Recursion for future cells and their standard errors |
+| `_pattern.py`, `_smoothing.py`, `_tail.py` | The steps smooth, override and tail |
+| `_base.py` | Base class of the estimators: input, stored cells, all `predict_*` methods |
+| `_chainladder.py` | `ChainLadder`: parameters and `fit` |
+| `_model_selection.py` | `DiagonalSplit` and `make_scorer` |
+
+All modules are private. The public API is what `reserving/__init__.py` exports.
+The reasons behind the design are in [docs/api_design.md](docs/api_design.md).
+
+## Tests
+
+Tests live in `src/reserving/tests`. `pixi run test` also runs the examples of all
+docstrings and the code blocks of the documentation.
+
+- **Published results** are compared at the precision printed in the paper, with
+  `assert_rounds_to`. Misprints are documented next to the corrected value.
+- **Reference values from R** are compared at full precision. The R code that
+  produced them is a comment above the values, so that they can be reproduced:
+
+  ```python
+  # library(ChainLadder)
+  # options(digits = 16)
+  # m <- MackChainLadder(GenIns, est.sigma = "Mack")
+  # m$Total.Mack.S.E
+  total_mack_se = 2447094.860834667
+  ```
+
+- **Invariances** are preferred over hard-coded numbers where possible: row
+  order, units of the claims, groups fitted together or separately. Some are
+  property-based tests with hypothesis.
+- **Every error message** that a user can trigger has a test.
+
+## Documentation
+
+The documentation is built with mkdocs-material from the files in `docs/` and
+from the docstrings.
+
+- Docstrings follow the numpydoc sections and are written in Markdown, with
+  formulas as `$...$` and `$$...$$`. Their examples are doctests.
+- The code blocks of `docs/index.md` and `docs/user_guide.md` are run when the
+  documentation is built, and their output is inserted. A block starts with
+
+  ````
+  ```python exec="1" source="above" result="text" session="guide"
+  ````
+
+  and has to `print` what it wants to show.
+- New public classes and functions have to be added to `docs/api.md`.
 
 ## Dependencies
 
@@ -100,6 +158,7 @@ in `pyproject.toml`, and add the environment to the test matrix in
 on every push to `main`:
 
 - `pixi run check` on Linux.
+- `pixi run docs-build` on Linux.
 - `pixi run test-cov` in all four test environments on Linux, and in `py315` on
   macOS and Windows.
 

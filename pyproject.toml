@@ -12,7 +12,7 @@ readme = "README.md"
 license = { file="LICENSE" }
 requires-python = ">=3.12"
 classifiers = [
-    "Development Status :: 1 - Planning",
+    "Development Status :: 3 - Alpha",
     "Framework :: Hatch",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -136,6 +136,15 @@ twine = "*"
 version = { cmd = "python -c 'import reserving; print(reserving.__version__)'", description = "Print the package version" }
 build = { cmd = "rm -rf dist && python -m build && twine check --strict dist/*", description = "Build sdist and wheel into dist/ and validate them" }
 
+[tool.pixi.feature.docs.dependencies]
+markdown-exec = "*"  # runs the code blocks of the user guide at build time
+mkdocs-material = "*"
+mkdocstrings-python = "*"
+
+[tool.pixi.feature.docs.tasks]
+docs = { cmd = "mkdocs serve", description = "Serve the documentation locally with live reload" }
+docs-build = { cmd = "mkdocs build --strict", description = "Build the documentation into site/, fail on warnings" }
+
 [tool.pixi.feature.jupyter.dependencies]
 jupyterlab = ">=4.2.5"
 matplotlib = ">=3.10.0"
@@ -164,10 +173,10 @@ scikit-learn = "1.8.0.*"
 scipy = "1.18.0.*"
 
 [tool.pixi.environments]
-# Day-to-day development: newest Python, tests, linters and build tools.
-default = { features = ["test", "lint", "build"], solve-group = "default" }
+# Day-to-day development: newest Python, tests, linters, build tools and docs.
+default = { features = ["test", "lint", "build", "docs"], solve-group = "default" }
 # Same package versions as default, plus JupyterLab.
-jupyter = { features = ["test", "lint", "build", "jupyter"], solve-group = "default" }
+jupyter = { features = ["test", "lint", "build", "docs", "jupyter"], solve-group = "default" }
 # Test matrix, also run in CI.
 py312-min = ["py312", "min", "test"]
 py313 = ["py313", "test"]

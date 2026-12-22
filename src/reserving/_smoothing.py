@@ -81,7 +81,7 @@ class WhittakerHenderson(BaseSmoother):
     trades off the fit to the estimated factors against the roughness of the
     smoothed factors and assumes no functional form. It therefore also handles
     patterns that are not monotone, e.g. factors that drop below 1 and rise
-    again. This class wraps :func:`scipy.signal.whittaker_henderson`.
+    again. This class wraps `scipy.signal.whittaker_henderson`.
 
     Parameters
     ----------
@@ -107,17 +107,17 @@ class WhittakerHenderson(BaseSmoother):
 
     Notes
     -----
-    The smoothed factors :math:`x_j` minimise
+    The smoothed factors $x_j$ minimise
 
-    .. math::
+    $$
+    \sum_j w_j (f_j - x_j)^2 + \lambda \sum_j (\Delta^p x_j)^2
+    $$
 
-        \sum_j w_j (f_j - x_j)^2 + \lambda \sum_j (\Delta^p x_j)^2
+    with the penalty strength $\lambda$ = `lamb`, the weights
+    $w_j$ and the difference operator $\Delta^p$ of order
+    $p$ = `order`.
 
-    with the penalty strength :math:`\lambda` = `lamb`, the weights
-    :math:`w_j` and the difference operator :math:`\Delta^p` of order
-    :math:`p` = `order`.
-
-    Only the ratio of :math:`\lambda` and the weights matters. The weights are
+    Only the ratio of $\lambda$ and the weights matters. The weights are
     therefore scaled to a mean of 1 before smoothing. This way, a value of
     `lamb` has the same effect for a small and for a large portfolio, and a
     similar meaning with and without volume weights. It also avoids numerical
@@ -195,18 +195,18 @@ class ExponentialDecay(BaseSmoother):
 
     The curve assumes that the development factors approach 1 exponentially,
 
-    .. math::
+    $$
+    f_j = 1 + \exp(a + b \cdot j) \quad \text{with} \quad b < 0,
+    $$
 
-        f_j = 1 + \exp(a + b \cdot j) \quad \text{with} \quad b < 0,
-
-    for the development lag :math:`j`. The parameters are estimated by ordinary
-    least squares of :math:`\log(f_j - 1)` on :math:`j`. Only factors greater
+    for the development lag $j$. The parameters are estimated by ordinary
+    least squares of $\log(f_j - 1)$ on $j$. Only factors greater
     than 1 can be used for that.
 
     The curve can be used in two ways:
 
     - As `smoother`, it replaces the estimated factors by the curve.
-    - As `factor` of a :class:`Tail`, it extrapolates beyond the last
+    - As `factor` of a [`Tail`][reserving.Tail], it extrapolates beyond the last
       development lag and gives a tail factor.
 
     Parameters
