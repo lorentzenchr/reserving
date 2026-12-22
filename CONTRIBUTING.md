@@ -45,7 +45,7 @@ pixi run test
 
 | Environment | Python | Contains | Purpose |
 |---|---|---|---|
-| `default` | newest | tests, ruff, mypy, build tools, mkdocs | Day-to-day development |
+| `default` | newest | tests, ruff, mypy, build tools, docs tools | Day-to-day development |
 | `jupyter` | newest | `default` plus JupyterLab, matplotlib, plotly | Notebooks |
 | `py312-min` | 3.12 | tests, oldest supported versions of all dependencies | Test matrix |
 | `py313` | 3.13 | tests | Test matrix |
@@ -103,8 +103,9 @@ docstrings and the code blocks of the documentation.
 
 ## Documentation
 
-The documentation is built with mkdocs-material from the files in `docs/` and
-from the docstrings.
+The documentation is built with [Zensical](https://zensical.org) from the files
+in `docs/` and from the docstrings. The site is configured in `zensical.toml`.
+The API reference is rendered by mkdocstrings.
 
 - Docstrings follow the numpydoc sections and are written in Markdown, with
   formulas as `$...$` and `$$...$$`. Their examples are doctests.
@@ -115,7 +116,9 @@ from the docstrings.
   ```python exec="1" source="above" result="text" session="guide"
   ````
 
-  and has to `print` what it wants to show.
+  and has to `print` what it wants to show. A block that raises does not fail
+  the build, its traceback ends up in the page. `test_docs.py` therefore runs
+  the same blocks as part of the test suite.
 - New public classes and functions have to be added to `docs/api.md`.
 
 ## Dependencies

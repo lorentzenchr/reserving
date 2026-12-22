@@ -137,13 +137,17 @@ version = { cmd = "python -c 'import reserving; print(reserving.__version__)'", 
 build = { cmd = "rm -rf dist && python -m build && twine check --strict dist/*", description = "Build sdist and wheel into dist/ and validate them" }
 
 [tool.pixi.feature.docs.dependencies]
-markdown-exec = "*"  # runs the code blocks of the user guide at build time
-mkdocs-material = "*"
 mkdocstrings-python = "*"
+zensical = "*"
+
+[tool.pixi.feature.docs.pypi-dependencies]
+# Runs the code blocks of the user guide at build time. From PyPI, because the
+# conda-forge package (1.12.5) is too old for zensical >= 0.1.
+markdown-exec = ">=1.13"
 
 [tool.pixi.feature.docs.tasks]
-docs = { cmd = "mkdocs serve", description = "Serve the documentation locally with live reload" }
-docs-build = { cmd = "mkdocs build --strict", description = "Build the documentation into site/, fail on warnings" }
+docs = { cmd = "zensical serve", description = "Serve the documentation locally with live reload" }
+docs-build = { cmd = "zensical build --clean --strict", description = "Build the documentation into site/, fail on warnings" }
 
 [tool.pixi.feature.jupyter.dependencies]
 jupyterlab = ">=4.2.5"

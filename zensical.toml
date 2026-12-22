@@ -1,0 +1,66 @@
+# Configuration of the documentation site, built with Zensical.
+# See https://zensical.org/docs/ for all settings.
+
+[project]
+site_name = "reserving"
+site_description = "Reserving methods for non-life insurance"
+repo_url = "https://github.com/lorentzenchr/reserving"
+repo_name = "lorentzenchr/reserving"
+edit_uri = ""
+# Rebuild on changes of the docstrings while serving.
+watch = ["src/reserving"]
+nav = [
+  { "Home" = "index.md" },
+  { "User guide" = "user_guide.md" },
+  { "API reference" = "api.md" },
+  { "API design" = "api_design.md" },
+]
+extra_javascript = [
+  "javascripts/mathjax.js",
+  "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js",
+]
+
+[project.theme]
+features = [
+  "content.code.copy",
+  "navigation.top",
+  "toc.follow",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to light mode"
+
+# Runs the code blocks of the user guide and inserts their output.
+[project.plugins.markdown-exec]
+
+# Renders the API reference from the docstrings.
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "numpy"
+docstring_section_style = "table"
+heading_level = 2
+members_order = "source"
+merge_init_into_class = true
+show_bases = false
+show_root_heading = true
+show_root_full_path = false
+show_signature_annotations = false
+show_source = false
+show_symbol_type_heading = true
+show_symbol_type_toc = true
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+toc.permalink = true
+pymdownx.arithmatex.generic = true
+pymdownx.highlight = {}
+pymdownx.superfences = {}
