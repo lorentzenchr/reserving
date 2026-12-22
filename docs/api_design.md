@@ -248,7 +248,7 @@ cl = rs.ChainLadder(
     origin_length=1,        # development periods per origin period
     alpha=1.0,              # variance exponent, see section 3
     last_n=None,            # use only the latest n diagonals for the factors
-    smoother=None,          # e.g. rs.WhittakerHenderson(lamb=1e4)
+    smoother=None,          # e.g. rs.WhittakerHenderson()
     factors=None,           # manual overrides
     tail=None,              # e.g. rs.Tail(1.02, se=0.01, sigma=50.0)
 )
@@ -270,9 +270,9 @@ lag:
 | `sigma`, `se` | $\hat\sigma_j$ and the standard error of the factor |
 | `source` | `"estimated"`, `"smoothed"`, `"override"` or `"tail"` |
 
-Other fitted attributes: `latest_` (latest observed cell per origin) and `links_`
-(one row per link with previous value, link ratio, weight and standardised
-residual, for the diagnostics and the bootstrap).
+Other fitted attributes: `cells_` (the training cells), `latest_` (latest observed
+cell per origin) and `links_` (one row per link with previous value, link ratio,
+weight and standardised residual, for the diagnostics and the bootstrap).
 
 ## 7. Prediction
 
@@ -427,11 +427,17 @@ A **smoother** is a parameter object that maps the estimated factors of one
 triangle to smoothed factors. With `group_by`, every group is smoothed
 separately.
 
-- `WhittakerHenderson(lamb, order=2, weights="volume")` wraps
+- `WhittakerHenderson(lamb="reml", order=2, weights="volume")` wraps
   `scipy.signal.whittaker_henderson`.
+  - `lamb="reml"` chooses the penalty per triangle by restricted maximum
+    likelihood. A number fixes it.
   - `weights="volume"` uses the column `volume` of `factors_`. The smoothed
     factors then preserve the volume-weighted sum of the factors.
   - `weights=None` smooths unweighted and gives every lag the same influence.
+  - The weights are scaled to a mean of 1. Only the ratio of `lamb` and the
+    weights matters, so a value of `lamb` then means the same for a small and
+    for a large portfolio, which is needed to tune it across groups. It also
+    avoids a numerical failure of the REML search with weights of many digits.
   - It handles non-monotone patterns, because it smooths the factors themselves
     and assumes no functional form.
 - Parametric curves such as exponential decay or inverse power. They can also
@@ -456,8 +462,9 @@ period. Every fold trains on all cells up to a diagonal and tests on the
 following `test_size` diagonals.
 
 - Test cells are restricted to what the training data can predict: the origin
-  must be in the training data, and the lag must be the target of at least one
-  training link. The cell of the oldest origin is therefore never tested.
+  must be in the training data, and the lag and all lags before it must be the
+  target of at least one training link of the same group. The cell of the
+  oldest origin is therefore never tested.
 - Late lags are estimated from few links in the truncated triangles, and a
   single 10 × 10 triangle gives a noisy score. Cross-validation is most
   convincing across many groups.
@@ -488,15 +495,20 @@ from sklearn.model_selection import GridSearchCV
 
 search = GridSearchCV(
     rs.ChainLadder(group_by=["company"], smoother=rs.WhittakerHenderson()),
-    {"smoother__lamb": [1e2, 1e4, 1e6], "last_n": [None, 5]},
-    cv=rs.DiagonalSplit(n_splits=3),
-    scoring=rs.make_scorer(mean_squared_error, cells="latest", by=["company"]),
+    {"smoother__lamb": [0.1, 1, 10, "reml"], "last_n": [None, 5]},
+    cv=rs.DiagonalSplit(n_splits=3, group_by=["company"]),
+    scoring=rs.make_scorer(
+        mean_squared_error, cells="latest", by=["company"], group_by=["company"]
+    ),
 ).fit(X, y)
 ```
 
-The splitter and the scorer read the origin and lag columns from `X`, so they
-need the column names again. The default names `origin` and `dev` avoid the
-repetition.
+The splitter and the scorer read the key columns from `X`, so they need the
+column names again: `group_by` whenever the estimator has it, `origin` and `dev`
+unless the default names are used.
+
+`sample_weight` goes to `fit` only. The scorer takes no weights: they describe
+the link ratios in the estimation, and all test cells count the same.
 
 ## 12. Other one-step models
 
@@ -801,8 +813,8 @@ A persisted model contains the training triangle.
 | `to_wide(df, ...)` / `to_long(df, ...)` | Display as a triangle, and read triangles from spreadsheets |
 | `link_ratios(df, ...)` | Add previous value and link ratio per row |
 | `to_cumulative(df, ...)` / `to_incremental(df, ...)` | Convert between incremental and cumulative claims |
-| `development_lag(...)`, `calendar_period(...)` | Derive integer lags and calendar positions from date columns |
-| `aggregate_claims(df, ...)` | Aggregate individual claim transactions to a long triangle |
+| `development_lag(...)`, `calendar_period(...)` | Derive integer lags and calendar positions from date columns (planned) |
+| `aggregate_claims(df, ...)` | Aggregate individual claim transactions to a long triangle (planned) |
 | `datasets.load_*()` | Reference triangles from the literature |
 
 `fit` runs the same validation as `validate_triangle`.
@@ -834,10 +846,13 @@ in one polars query for all groups. All output frames carry the group columns.
 
 **Edge cases** fail loudly instead of being repaired silently:
 
-- a previous value of zero, or a negative one where $\alpha$ is not an integer:
-  error that names the cells, unless their weight is 0;
+- a previous value that is zero or negative: error that names the cells, unless
+  their weight is 0. This holds for every $\alpha$, because neither the link
+  ratio nor its variance is meaningful then;
 - a lag without any link with positive weight: no factor, and an error when a
   prediction needs it;
+- a group without any factor at all: error in `fit`, because every prediction
+  would silently equal the latest observed value;
 - an origin in `X` at prediction time that was not in the training data: error.
 
 ## 19. Dependencies
@@ -846,8 +861,8 @@ in one polars query for all groups. All output frames carry the group columns.
 |---|---|---|
 | polars | 2.0 | Everything |
 | scipy | 1.18 | `scipy.signal.whittaker_henderson`, distributions for the bootstrap |
-| scikit-learn | 1.10 | `BaseEstimator`, `clone`, model selection |
-| numpy | to be set | Arrays returned by `predict` |
+| scikit-learn | 1.8 | `BaseEstimator`, `clone`, model selection |
+| numpy | 2.1.3 | Arrays returned by `predict` |
 | Plotting library | optional | Plots, see [§15] |
 
 ## 20. Open questions
@@ -877,6 +892,31 @@ in one polars query for all groups. All output frames carry the group columns.
 - Dependence between triangles, and therefore standard errors of totals across
   groups.
 - Individual claims reserving. The package starts from aggregated cells.
+
+## 22. Implementation status
+
+Version 0.1 implements:
+
+| Section | Implemented | Not yet |
+|---|---|---|
+| [§4], [§17] | Long frames; `validate_triangle`, `to_wide`, `to_long`, `to_cumulative`, `to_incremental`, `link_ratios`; two data sets | Helpers for dates and for individual claims |
+| [§5]–[§8] | `ChainLadder` with `alpha`, `last_n`, `sample_weight`, `group_by`, `origin_length`, overrides; all `predict_*` methods | |
+| [§9] | Standard errors of Mack (1993, 1999), per origin and total | Bootstrap |
+| [§10] | `WhittakerHenderson`, `ExponentialDecay`, `Tail` with a number or a curve | Other curves, e.g. inverse power |
+| [§11] | `DiagonalSplit`, `make_scorer` | A `backtest` function that returns predictions |
+| [§12]–[§14] | Several measures through `group_by`; frequency-severity variant B by hand | `LinkRatioRegressor`, `ExposureMethod`, `FrequencySeverity` |
+| [§15], [§16] | `links_` with standardised residuals; pickle | Diagnostic functions and plots; a persistence format |
+
+The code is laid out for the extensions:
+
+- `_factors.py` estimates rates per exposure and knows nothing about chain
+  ladder. `ChainLadder.fit` only sets the exposure to the previous cumulative
+  value ([§13]).
+- `_base.py` holds input validation, the stored cells and all `predict_*`
+  methods. A new estimator implements `fit` and one method that projects the
+  latest cells ([§12]).
+- `_pattern.py` holds the steps smooth, override and tail as functions of the
+  frame of factors.
 
 ## References
 
