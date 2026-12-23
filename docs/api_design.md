@@ -507,8 +507,14 @@ The splitter and the scorer read the key columns from `X`, so they need the
 column names again: `group_by` whenever the estimator has it, `origin` and `dev`
 unless the default names are used.
 
-`sample_weight` goes to `fit` only. The scorer takes no weights: they describe
-the link ratios in the estimation, and all test cells count the same.
+`sample_weight` describes the link ratios in the estimation, so by default all
+test cells count the same in scoring. `make_scorer(..., weighted=True)` passes
+the weights of the test cells to the metric as well, mainly to keep cells out of
+the backtest that are excluded from the estimation by a weight of 0. It is
+restricted to the comparison cell by cell (`by=None`), because a weighted sum of
+claims has no clear meaning. The scorer accepts `sample_weight` in both cases,
+so scikit-learn does not warn about unused weights. With metadata routing, the
+scorer requests the weights exactly if `weighted=True`.
 
 ## 12. Other one-step models
 

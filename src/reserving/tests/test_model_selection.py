@@ -334,10 +334,102 @@ def test_scorer_repr_and_pickle(backtest):
     )
     assert repr(scorer) == (
         "make_scorer(mean_absolute_error, cells='latest', scale='cumulative', "
-        "by=['lob'], greater_is_better=False)"
+        "by=['lob'], weighted=False, greater_is_better=False)"
     )
     restored = pickle.loads(pickle.dumps(scorer))
     assert restored(cl, X_test, y_test) == scorer(cl, X_test, y_test)
+
+
+@pytest.mark.parametrize("cells", ["all", "latest"])
+@pytest.mark.parametrize("scale", ["cumulative", "incremental"])
+def test_scorer_weighted(backtest, cells, scale):
+    """With weighted=True, the weights of the compared cells go to the metric."""
+    cl, X_test, y_test, _ = backtest
+    weight = np.linspace(0.5, 2.0, X_test.height)
+    weight[[0, 5]] = 0.0  # excluded cells
+    kwargs = {"cells": cells, "scale": scale, "group_by": "lob"}
+    score = make_scorer(mean_squared_error, weighted=True, **kwargs)(
+        cl, X_test, y_test, sample_weight=weight
+    )
+
+    # The metric applied by hand to the compared cells.
+    keys = ["lob", "origin", "dev"]
+    frame = X_test.with_columns(actual=y_test, weight=pl.Series(weight)).join(
+        cl.predict_development(), on=keys, how="left", maintain_order="left"
+    )
+    actual, predicted = "actual", "cumulative"
+    if scale == "incremental":
+        # Every test cell has its previous cell in the test or the training data.
+        known = pl.concat(
+            [
+                X_test.select(*keys, previous=y_test),
+                cl.cells_.select(*keys, previous="value"),
+            ]
+        ).with_columns(pl.col("dev") + 1)
+        frame = frame.join(known, on=keys, how="left", maintain_order="left")
+        frame = frame.with_columns(actual=pl.col("actual") - pl.col("previous"))
+        predicted = "incremental"
+    if cells == "latest":
+        frame = frame.filter(pl.col("dev") == pl.col("dev").max().over("lob", "origin"))
+    expected = mean_squared_error(
+        frame[actual], frame[predicted], sample_weight=frame["weight"]
+    )
+    assert_allclose(score, -expected)
+
+    if scale == "cumulative" and cells == "all":
+        # A weight of 0 is the same as leaving the cell out.
+        keep = weight > 0
+        score_without = make_scorer(mean_squared_error, weighted=True, **kwargs)(
+            cl, X_test.filter(keep), y_test.filter(keep), sample_weight=weight[keep]
+        )
+        assert_allclose(score, score_without)
+
+    # Without the flag, weights are ignored.
+    unweighted = make_scorer(mean_squared_error, **kwargs)
+    assert unweighted(cl, X_test, y_test, sample_weight=weight) == unweighted(
+        cl, X_test, y_test
+    )
+    assert unweighted(cl, X_test, y_test) != score
+
+
+def test_scorer_weighted_errors(backtest):
+    cl, X_test, y_test, _ = backtest
+    with pytest.raises(TypeError, match="weighted must be True or False, got 1"):
+        make_scorer(mean_absolute_error, weighted=1)
+    with pytest.raises(ValueError, match=r"only available .* got by=\['origin'\]"):
+        make_scorer(mean_absolute_error, weighted=True, by="origin")
+    with pytest.raises(ValueError, match="Remove sample_weight from the additional"):
+        make_scorer(mean_absolute_error, weighted=True, sample_weight=[1.0])
+
+    with pytest.raises(TypeError, match="needs a metric with the argument sample_"):
+        make_scorer(lambda y_true, y_pred: 0.0, weighted=True)
+    # Arbitrary keyword arguments are enough to be called with sample_weight.
+    make_scorer(lambda y_true, y_pred, **kwargs: 0.0, weighted=True)
+    # A callable without signature is given the benefit of the doubt.
+    make_scorer(max, weighted=True)
+
+    scorer = make_scorer(mean_absolute_error, weighted=True, group_by="lob")
+    with pytest.raises(ValueError, match="weighted=True, but it received no sample_"):
+        scorer(cl, X_test, y_test)
+    weight = np.ones(X_test.height)
+    with pytest.raises(ValueError, match="sample_weight has 3 elements"):
+        scorer(cl, X_test, y_test, sample_weight=weight[:3])
+    weight[2] = -1.0
+    with pytest.raises(ValueError, match="sample_weight must not be negative"):
+        scorer(cl, X_test, y_test, sample_weight=weight)
+    with pytest.raises(ValueError, match="total sample_weight of 0"):
+        scorer(cl, X_test, y_test, sample_weight=np.zeros(X_test.height))
+    # A scorer without the flag does not even look at the weights.
+    make_scorer(mean_absolute_error, group_by="lob")(
+        cl, X_test, y_test, sample_weight="no weights"
+    )
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_scorer_metadata_request(weighted):
+    """With metadata routing, the scorer wants the weights only if weighted."""
+    request = make_scorer(mean_absolute_error, weighted=weighted).get_metadata_routing()
+    assert request.score.requests == {"sample_weight": weighted}
 
 
 # ----------------------------------------------------------------------------
@@ -407,40 +499,81 @@ def test_grid_search_with_smoother_as_parameter(taylor_ashe):
 
 
 @pytest.mark.parametrize("routing", [False, True])
-def test_sample_weight_in_grid_search(taylor_ashe, routing):
-    """Weights describe the links for the estimation, they go to `fit` only."""
+@pytest.mark.parametrize("weighted", [False, True])
+def test_sample_weight_in_grid_search(taylor_ashe, routing, weighted):
+    """Weights always go to `fit`, and to the scorer if it is weighted."""
     X, y = taylor_ashe
-    excluded = (X["origin"] == 2) & (X["dev"] == 2)
-    weight = X.select(w=pl.when(excluded).then(0.0).otherwise(1.0))["w"]
+    # One link is excluded in the training data of the first split, and one on
+    # its test diagonal.
     cv = DiagonalSplit(n_splits=2)
+    train, test = next(iter(cv.split(X)))
+    in_fit = (X["origin"] == 2) & (X["dev"] == 2)
+    in_test = (X["origin"] == 4) & (X["dev"] == 6)
+    assert in_fit[train].sum() == 1
+    assert in_test[test].sum() == 1
+    weight = X.select(w=pl.when(in_fit | in_test).then(0.0).otherwise(1.0))["w"]
     search = GridSearchCV(
         ChainLadder(),
         {"alpha": [0, 1]},
         cv=cv,
-        scoring=make_scorer(mean_absolute_error),
+        scoring=make_scorer(mean_absolute_error, weighted=weighted),
     )
+    # No warning in any of the cases.
     if routing:
-        # The explicit way of scikit-learn to say where the weights go.
+        # The explicit way of scikit-learn to say where the weights go. The
+        # scorer requests them by itself.
         with sklearn.config_context(enable_metadata_routing=True):
             search.estimator.set_fit_request(sample_weight=True)
             search.fit(X, y, sample_weight=weight)
     else:
-        # Without it, scikit-learn warns that the weights are not used in scoring.
-        with pytest.warns(UserWarning, match="does not support sample_weight"):
-            search.fit(X, y, sample_weight=weight)
+        search.fit(X, y, sample_weight=weight)
 
     links = search.best_estimator_.links_
     without_weight = links.filter(pl.col("weight") == 0)
-    assert without_weight.select("origin", "dev").rows() == [(2, 2)]
+    assert without_weight.select("origin", "dev").rows() == [(2, 2), (4, 6)]
     # The weights are sliced along with the cells in every split.
-    train, test = next(iter(cv.split(X)))
     scores = search.cv_results_["split0_test_score"]
     for alpha, score in zip([0, 1], scores, strict=True):
         cl = ChainLadder(alpha=alpha)
         cl.fit(X[train], y[train], sample_weight=weight[train])
-        assert_allclose(score, -mean_absolute_error(y[test], cl.predict(X[test])))
+        predicted = cl.predict(X[test])
+        expected = {
+            flag: -mean_absolute_error(
+                y[test], predicted, sample_weight=weight[test] if flag else None
+            )
+            for flag in (False, True)
+        }
+        assert_allclose(score, expected[weighted])
+        assert score != expected[not weighted]
         cl.fit(X[train], y[train])
         assert score != -mean_absolute_error(y[test], cl.predict(X[test]))
+
+
+@pytest.mark.parametrize("function", [cross_val_score, cross_validate])
+def test_sample_weight_in_cross_validation(taylor_ashe, function):
+    """Without metadata routing, these functions give the scorer no weights."""
+    X, y = taylor_ashe
+    cv = DiagonalSplit(n_splits=2)
+    excluded = (X["origin"] == 4) & (X["dev"] == 6)
+    weight = X.select(w=pl.when(excluded).then(0.0).otherwise(1.0))["w"]
+    kwargs = {"cv": cv, "params": {"sample_weight": weight}, "error_score": "raise"}
+
+    def scores(estimator, **scorer_kwargs):
+        scorer = make_scorer(mean_absolute_error, **scorer_kwargs)
+        result = function(estimator, X, y, scoring=scorer, **kwargs)
+        return result["test_score"] if isinstance(result, dict) else result
+
+    unweighted = scores(ChainLadder())
+    with pytest.raises(ValueError, match="cross_validate only do so with the metadata"):
+        scores(ChainLadder(), weighted=True)
+
+    with sklearn.config_context(enable_metadata_routing=True):
+        estimator = ChainLadder().set_fit_request(sample_weight=True)
+        assert_allclose(scores(estimator), unweighted)
+        weighted = scores(estimator, weighted=True)
+    # The excluded cell is a test cell of the first split only.
+    assert weighted[0] != unweighted[0]
+    assert weighted[1] == unweighted[1]
 
 
 def test_cross_val_score_and_cross_validate(taylor_ashe):

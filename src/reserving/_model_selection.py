@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Iterator, Sequence
 from numbers import Integral
 
 import numpy as np
 import polars as pl
+from sklearn.utils.metadata_routing import MetadataRequest
 
 from reserving._factors import calendar_position
 from reserving._keys import Keys, make_keys
@@ -198,6 +200,7 @@ class _TriangleScorer:
         cells,
         scale,
         by,
+        weighted,
         greater_is_better,
         origin,
         dev,
@@ -208,6 +211,7 @@ class _TriangleScorer:
         self.cells = cells
         self.scale = scale
         self.by = by
+        self.weighted = weighted
         self.greater_is_better = greater_is_better
         self.origin = origin
         self.dev = dev
@@ -218,10 +222,21 @@ class _TriangleScorer:
         name = getattr(self.metric, "__name__", repr(self.metric))
         return (
             f"make_scorer({name}, cells={self.cells!r}, scale={self.scale!r}, "
-            f"by={self.by!r}, greater_is_better={self.greater_is_better!r})"
+            f"by={self.by!r}, weighted={self.weighted!r}, "
+            f"greater_is_better={self.greater_is_better!r})"
         )
 
-    def __call__(self, estimator, X, y) -> float:
+    def get_metadata_routing(self) -> MetadataRequest:
+        """Tell scikit-learn whether the scorer wants `sample_weight`.
+
+        Only used with metadata routing of scikit-learn. The request follows
+        from `weighted`, so there is no need for a `set_score_request`.
+        """
+        request = MetadataRequest(owner=type(self).__name__)
+        request.score.add_request(param="sample_weight", alias=self.weighted)
+        return request
+
+    def __call__(self, estimator, X, y, sample_weight=None) -> float:
         keys = make_keys(self.origin, self.dev, self.group_by)
         check_key_columns(X, keys)
         by = None if self.by is None else list(self.by)
@@ -233,6 +248,8 @@ class _TriangleScorer:
         frame = X.select(*keys.cell, *extra).with_columns(
             _actual=as_float_series(y, name="y", length=X.height)
         )
+        if self.weighted:
+            frame = frame.with_columns(_weight=self._check_weight(sample_weight, X))
         if self.scale == "cumulative":
             frame = frame.with_columns(
                 _predicted=pl.Series(estimator.predict(X), dtype=pl.Float64)
@@ -247,10 +264,47 @@ class _TriangleScorer:
             frame = aggregate(
                 frame, by, pl.col("_actual").sum(), pl.col("_predicted").sum()
             )
+        kwargs = dict(self.kwargs)
+        if self.weighted:
+            if frame["_weight"].sum() <= 0:
+                msg = (
+                    "The compared cells have a total sample_weight of 0, there "
+                    "is nothing left to score."
+                )
+                raise ValueError(msg)
+            kwargs["sample_weight"] = frame["_weight"].to_numpy()
         score = self.metric(
-            frame["_actual"].to_numpy(), frame["_predicted"].to_numpy(), **self.kwargs
+            frame["_actual"].to_numpy(), frame["_predicted"].to_numpy(), **kwargs
         )
         return float(score) if self.greater_is_better else -float(score)
+
+    @staticmethod
+    def _check_weight(sample_weight, X: pl.DataFrame) -> pl.Series:
+        if sample_weight is None:
+            msg = (
+                "The scorer was made with weighted=True, but it received no "
+                "sample_weight. GridSearchCV passes it on from its fit method, "
+                "i.e. fit(X, y, sample_weight=...). cross_val_score and "
+                "cross_validate only do so with the metadata routing of "
+                "scikit-learn, i.e. "
+                "sklearn.set_config(enable_metadata_routing=True) and "
+                "params={'sample_weight': ...}."
+            )
+            raise ValueError(msg)
+        weight = as_float_series(sample_weight, name="sample_weight", length=X.height)
+        if (weight < 0).any():
+            msg = "sample_weight must not be negative."
+            raise ValueError(msg)
+        return weight
+
+
+def _accepts_sample_weight(metric: Callable) -> bool:
+    """Whether `metric` can be called with the argument `sample_weight`."""
+    try:
+        parameters = inspect.signature(metric).parameters.values()
+    except (TypeError, ValueError):  # no signature available, e.g. some builtins
+        return True
+    return any(p.name == "sample_weight" or p.kind is p.VAR_KEYWORD for p in parameters)
 
 
 def _with_increments(frame: pl.DataFrame, estimator, keys: Keys) -> pl.DataFrame:
@@ -327,6 +381,7 @@ def make_scorer(
     cells: str = "all",
     scale: str = "cumulative",
     by: Sequence[str] | None = None,
+    weighted: bool = False,
     greater_is_better: bool = False,
     origin: str = "origin",
     dev: str = "dev",
@@ -362,6 +417,15 @@ def make_scorer(
         may offset each other. None compares cell by cell. For example,
         ``by=["origin"]`` compares per origin period and ``by=[]`` compares the
         total over all cells.
+    weighted : bool, default=False
+        Whether the scorer uses `sample_weight`.
+
+        - False: all compared cells count the same. A `sample_weight` that the
+          scorer receives is ignored.
+        - True: the weights of the compared cells are passed to `metric` as
+          `sample_weight`. In particular, a cell with a weight of 0 does not
+          count. Only available for the comparison cell by cell, i.e.
+          ``by=None``.
     greater_is_better : bool, default=False
         Whether a larger value of the metric is better. The default is right
         for losses such as the mean squared error. As scikit-learn maximises
@@ -378,7 +442,8 @@ def make_scorer(
     Returns
     -------
     callable
-        Scorer with the signature ``scorer(estimator, X, y)``.
+        Scorer with the signature
+        ``scorer(estimator, X, y, sample_weight=None)``.
 
     See Also
     --------
@@ -396,13 +461,25 @@ def make_scorer(
     data, e.g. with ``return_train_score=True``, is therefore always perfect and
     carries no information.
 
-    The scorer takes no `sample_weight`: the weights of this package describe
-    the link ratios in the estimation of the factors, and all test cells count
-    the same. If `sample_weight` is passed to ``GridSearchCV.fit``,
-    scikit-learn therefore warns that the scorer does not use it. To state
-    explicitly that the weights are meant for `fit` only, use metadata
-    routing, i.e. ``sklearn.set_config(enable_metadata_routing=True)`` and
-    ``ChainLadder().set_fit_request(sample_weight=True)``.
+    **Weights.** The weights of this package describe the link ratios in the
+    estimation of the factors: the weight on a row belongs to the step into
+    that cell. By default, they play no role in scoring. With
+    ``weighted=True``, the metric uses the same weights for the test cells. The
+    main use is to keep cells out of the backtest that are also excluded from
+    the estimation by a weight of 0. On the cumulative scale, the later cells
+    of such an origin period still contain the excluded increment. With
+    ``scale="incremental"`` or ``DiagonalSplit(test_size=1)``, they do not.
+
+    scikit-learn decides whether the scorer receives the weights:
+
+    - ``GridSearchCV.fit(X, y, sample_weight=...)`` passes them to `fit` of
+      the estimator and to the scorer.
+    - ``cross_val_score`` and ``cross_validate`` pass them to the scorer only
+      with metadata routing, i.e.
+      ``sklearn.set_config(enable_metadata_routing=True)``.
+    - With metadata routing, the scorer requests the weights exactly if
+      ``weighted=True``. The estimator has to request them explicitly by
+      ``ChainLadder().set_fit_request(sample_weight=True)``.
 
     Examples
     --------
@@ -432,12 +509,33 @@ def make_scorer(
         raise ValueError(msg)
     if isinstance(by, str):
         by = [by]
+    if not isinstance(weighted, bool):
+        msg = f"weighted must be True or False, got {weighted!r}."
+        raise TypeError(msg)
+    if weighted:
+        if by is not None:
+            msg = (
+                "weighted=True is only available for the comparison cell by "
+                f"cell, i.e. by=None, got by={by!r}."
+            )
+            raise ValueError(msg)
+        if "sample_weight" in kwargs:
+            msg = (
+                "With weighted=True, the scorer passes its own sample_weight to "
+                "the metric. Remove sample_weight from the additional arguments."
+            )
+            raise ValueError(msg)
+        if not _accepts_sample_weight(metric):
+            name = getattr(metric, "__name__", repr(metric))
+            msg = f"weighted=True needs a metric with the argument sample_weight, got {name}."
+            raise TypeError(msg)
     make_keys(origin, dev, group_by)
     return _TriangleScorer(
         metric,
         cells=cells,
         scale=scale,
         by=by,
+        weighted=weighted,
         greater_is_better=greater_is_better,
         origin=origin,
         dev=dev,

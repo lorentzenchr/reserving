@@ -386,6 +386,7 @@ The scorer offers several notions of error:
 | `cells` | `"all"` test cells, or only the `"latest"` cell of every origin period, the best available proxy of the ultimate |
 | `scale` | `"cumulative"` claims or `"incremental"` claims |
 | `by` | Compare cell by cell (default), or sum first, e.g. `by=["origin"]` or `by=[]` for the total |
+| `weighted` | All test cells count the same (default), or `weighted=True` to use the `sample_weight` passed to `search.fit`, e.g. to leave out cells with a weight of 0 |
 
 !!! note "Read backtests with care"
 
