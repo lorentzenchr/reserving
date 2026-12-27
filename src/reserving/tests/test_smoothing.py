@@ -82,11 +82,13 @@ def test_whittaker_henderson_does_not_depend_on_the_scale_of_the_volume(
 def test_whittaker_henderson_is_scipy(raw, lamb):
     dev, f, volume = (raw[c].to_numpy() for c in ("dev", "f", "volume"))
     weighted = WhittakerHenderson(lamb=lamb).smooth(dev, f, volume)
-    # The weights are scaled to a mean of 1.
+    # The weights are scaled to a mean of 1. Scaled in another way, they may
+    # differ in the last bit. The optimiser of REML amplifies such a difference,
+    # depending on the build of numpy and scipy.
     expected = whittaker_henderson(
         f, lamb=lamb, order=2, weights=volume / volume.mean()
     )
-    assert_allclose(weighted, expected.x, rtol=1e-12)
+    assert_allclose(weighted, expected.x, rtol=1e-6 if lamb == "reml" else 1e-12)
     unweighted = WhittakerHenderson(lamb=lamb, weights=None).smooth(dev, f, volume)
     expected = whittaker_henderson(f, lamb=lamb, order=2)
     assert_allclose(unweighted, expected.x, rtol=1e-12)
