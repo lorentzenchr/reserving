@@ -5,15 +5,22 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Iterator, Sequence
 from numbers import Integral
+from typing import Any
 
 import numpy as np
 import polars as pl
 from sklearn.utils.metadata_routing import MetadataRequest
 
-from reserving._factors import calendar_position
-from reserving._keys import Keys, make_keys
+from reserving._keys import Keys, calendar_position, make_keys
 from reserving._utils import aggregate, describe_rows, join, over
-from reserving._validation import as_float_series, check_key_columns
+from reserving._validation import (
+    as_float_series,
+    cast_keys,
+    check_cells,
+    check_diagonals,
+    check_key_columns,
+    check_origin_length,
+)
 
 
 class DiagonalSplit:
@@ -30,11 +37,16 @@ class DiagonalSplit:
     predict:
 
     - The origin period has at least one cell in the training set.
-    - The development lag is reached by at least one link of the training set
-      of the same group, as well as all lags before it.
+    - Every development lag from the one after the latest training cell of the
+      origin period up to the lag of the test cell is reached by at least one
+      link of the training set of the same group, so that it has a development
+      factor.
 
     The next cell of the oldest origin period is therefore never tested, as no
-    development factor can be estimated for it.
+    development factor can be estimated for it. A group without any link in a
+    training set, e.g. a young line of business with a single diagonal at that
+    time, is left out of this training and test set, because no model can be
+    fitted to it.
 
     Parameters
     ----------
@@ -64,6 +76,14 @@ class DiagonalSplit:
 
     The test sets do not partition the data. Tools that require this, such as
     `sklearn.model_selection.cross_val_predict`, cannot be used.
+
+    The splitter does not see the `sample_weight` of `fit`. If weights of 0
+    exclude all link ratios of a development lag in a training set, the test
+    cells that need its factor cannot be predicted.
+
+    `X` has to be a valid triangle, see
+    [`validate_triangle`][reserving.validate_triangle]. Several triangles need
+    `group_by`, like the estimator.
 
     Examples
     --------
@@ -136,13 +156,22 @@ class DiagonalSplit:
         test : ndarray
             Row indices of the test set.
         """
-        for name in ("n_splits", "test_size", "origin_length"):
+        for name in ("n_splits", "test_size"):
             value = getattr(self, name)
             if not isinstance(value, Integral) or value < 1:
                 msg = f"{name} must be a positive integer, got {value!r}."
                 raise ValueError(msg)
+        check_origin_length(self.origin_length)
         keys = make_keys(self.origin, self.dev, self.group_by)
         check_key_columns(X, keys)
+        # The same rules as in `fit` of the estimators. In particular, several
+        # triangles without `group_by` show up as duplicate cells.
+        hint = (
+            "\nIf X holds several triangles, DiagonalSplit needs the columns that "
+            "identify them as group_by, like the estimator."
+        )
+        check_cells(X, keys, duplicate_hint=hint)
+        check_diagonals(X, keys, origin_length=self.origin_length)
         cells = (
             X.select(keys.cell)
             .with_row_index("_row")
@@ -156,26 +185,42 @@ class DiagonalSplit:
                 (pl.col("_position") > cut)
                 & (pl.col("_position") <= cut + self.test_size)
             )
-            # Lags that are the target of a link of the training set. Only the
-            # consecutive lags from the first one on can be reached.
+            # Lags that are the target of a link of the training set, i.e. that
+            # get a development factor. `_run` numbers the runs of consecutive
+            # lags: a cell can be predicted if all lags from the one after the
+            # latest training cell of its origin period up to its own lag have a
+            # factor, i.e. if both are in the same run.
             first = over(pl.col(keys.dev).min(), keys.series)
             reached = (
                 train.filter(pl.col(keys.dev) > first)
-                .select(keys.lag)
+                .select(*keys.groups, pl.col(keys.dev).cast(pl.Int64))
                 .unique()
                 .sort(keys.lag)
                 .with_columns(
-                    _offset=pl.col(keys.dev)
-                    - over(pl.col(keys.dev).min(), keys.groups),
-                    _index=over(pl.int_range(pl.len()), keys.groups),
+                    _run=pl.col(keys.dev) - over(pl.int_range(pl.len()), keys.groups)
                 )
-                .filter(pl.col("_offset") == pl.col("_index"))
             )
-            ends = aggregate(reached, keys.groups, pl.col(keys.dev).max().alias("_end"))
-            known = train.select(keys.series).unique()
-            test = test.join(known, on=keys.series, how="semi")
-            test = join(test, ends, on=keys.groups, how="inner").filter(
-                pl.col(keys.dev) <= pl.col("_end")
+            # A group without any link cannot be fitted. It is left out.
+            if keys.groups:
+                train = train.join(reached, on=keys.groups, how="semi")
+            starts = train.group_by(keys.series).agg(
+                _next=pl.col(keys.dev).cast(pl.Int64).max() + 1
+            )
+            test = (
+                test.join(starts, on=keys.series, how="inner")
+                .with_columns(_dev=pl.col(keys.dev).cast(pl.Int64))
+                .join(
+                    reached.rename({keys.dev: "_dev"}),
+                    on=[*keys.groups, "_dev"],
+                    how="inner",
+                )
+                .join(
+                    reached.rename({keys.dev: "_next", "_run": "_next_run"}),
+                    on=[*keys.groups, "_next"],
+                    how="inner",
+                )
+                .filter(pl.col("_run") == pl.col("_next_run"))
+                .sort("_row")
             )
             if train.height == 0 or test.height == 0:
                 msg = (
@@ -236,8 +281,33 @@ class _TriangleScorer:
         request.score.add_request(param="sample_weight", alias=self.weighted)
         return request
 
+    def _resolve_keys(self, estimator) -> Keys:
+        """Key columns of the estimator, checked against those of the scorer."""
+        fitted = _key_parameters(estimator)
+        if fitted is None:
+            return make_keys(self.origin or "origin", self.dev or "dev", self.group_by)
+        keys = make_keys(**fitted)
+        for name, expected in (("origin", keys.origin), ("dev", keys.dev)):
+            given = getattr(self, name)
+            if given is not None and given != expected:
+                self._raise_mismatch(name, given, fitted[name])
+        if self.group_by is not None:
+            given = make_keys(keys.origin, keys.dev, self.group_by).group_by
+            if given != keys.group_by:
+                self._raise_mismatch("group_by", self.group_by, fitted["group_by"])
+        return keys
+
+    @staticmethod
+    def _raise_mismatch(name: str, given: object, expected: object) -> None:
+        msg = (
+            f"The scorer was made with {name}={given!r}, but the estimator has "
+            f"{name}={expected!r}. The scorer takes the key columns from the "
+            "estimator, so this argument of make_scorer can be left out."
+        )
+        raise ValueError(msg)
+
     def __call__(self, estimator, X, y, sample_weight=None) -> float:
-        keys = make_keys(self.origin, self.dev, self.group_by)
+        keys = self._resolve_keys(estimator)
         check_key_columns(X, keys)
         by = None if self.by is None else list(self.by)
         missing = [c for c in by or [] if c not in X.columns]
@@ -298,6 +368,27 @@ class _TriangleScorer:
         return weight
 
 
+def _key_parameters(estimator) -> dict[str, Any] | None:
+    """Parameters `origin`, `dev` and `group_by` of an estimator of this package.
+
+    The estimator may be wrapped by a Pipeline, a TransformedTargetRegressor or
+    a parameter search of scikit-learn. Returns None for any other estimator.
+    """
+    names = ("origin", "dev", "group_by")
+    while True:
+        if all(hasattr(estimator, name) for name in names):
+            return {name: getattr(estimator, name) for name in names}
+        for attribute in ("regressor_", "best_estimator_"):
+            if hasattr(estimator, attribute):
+                estimator = getattr(estimator, attribute)
+                break
+        else:
+            steps = getattr(estimator, "steps", None)
+            if not steps:
+                return None
+            estimator = steps[-1][1]
+
+
 def _accepts_sample_weight(metric: Callable) -> bool:
     """Whether `metric` can be called with the argument `sample_weight`."""
     try:
@@ -327,9 +418,13 @@ def _with_increments(frame: pl.DataFrame, estimator, keys: Keys) -> pl.DataFrame
     # the previous lag of an unsigned integer could underflow.
     as_int = [pl.col(keys.origin).cast(pl.Int64), pl.col(keys.dev).cast(pl.Int64)]
     development = development.with_columns(as_int)
-    frame = frame.with_columns(
-        *[pl.col(c).cast(schema[c]) for c in keys.groups], *as_int
+    groups = cast_keys(
+        frame,
+        {c: schema[c] for c in keys.groups},
+        name="X",
+        reference="the training data",
     )
+    frame = frame.with_columns(*groups, *as_int)
     frame = join(
         frame,
         development.select(*keys.cell, _predicted="incremental"),
@@ -383,8 +478,8 @@ def make_scorer(
     by: Sequence[str] | None = None,
     weighted: bool = False,
     greater_is_better: bool = False,
-    origin: str = "origin",
-    dev: str = "dev",
+    origin: str | None = None,
+    dev: str | None = None,
     group_by: str | Sequence[str] | None = None,
     **kwargs,
 ) -> Callable:
@@ -430,12 +525,17 @@ def make_scorer(
         Whether a larger value of the metric is better. The default is right
         for losses such as the mean squared error. As scikit-learn maximises
         scores, the scorer then returns the negated metric.
-    origin : str, default="origin"
-        Column of `X` with the origin period.
-    dev : str, default="dev"
-        Column of `X` with the development lag.
+    origin : str or None, default=None
+        Column of `X` with the origin period. None takes it from the estimator
+        that is scored, so it is not needed for the estimators of this package.
+        For other estimators, None means ``"origin"``.
+    dev : str or None, default=None
+        Column of `X` with the development lag. As for `origin`, None takes it
+        from the estimator, and means ``"dev"`` for other estimators.
     group_by : str, list of str or None, default=None
-        Columns of `X` that identify independent triangles.
+        Columns of `X` that identify independent triangles. As for `origin`,
+        None takes them from the estimator, and means no groups for other
+        estimators.
     **kwargs
         Additional arguments passed to `metric`.
 
@@ -529,7 +629,18 @@ def make_scorer(
             name = getattr(metric, "__name__", repr(metric))
             msg = f"weighted=True needs a metric with the argument sample_weight, got {name}."
             raise TypeError(msg)
-    make_keys(origin, dev, group_by)
+    for name, column in (("origin", origin), ("dev", dev)):
+        if column is not None and not isinstance(column, str):
+            msg = f"{name} must be a column name (str) or None, got {column!r}."
+            raise TypeError(msg)
+    make_keys(origin or "origin", dev or "dev", group_by)
+    internal = [name for name in by or [] if name.startswith("_")]
+    if internal:
+        msg = (
+            f"The column names {internal} in by start with an underscore. Such "
+            "names are reserved for internal use, please rename the columns."
+        )
+        raise ValueError(msg)
     return _TriangleScorer(
         metric,
         cells=cells,

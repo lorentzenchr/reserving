@@ -497,15 +497,17 @@ search = GridSearchCV(
     rs.ChainLadder(group_by=["company"], smoother=rs.WhittakerHenderson()),
     {"smoother__lamb": [0.1, 1, 10, "reml"], "last_n": [None, 5]},
     cv=rs.DiagonalSplit(n_splits=3, group_by=["company"]),
-    scoring=rs.make_scorer(
-        mean_squared_error, cells="latest", by=["company"], group_by=["company"]
-    ),
+    scoring=rs.make_scorer(mean_squared_error, cells="latest", by=["company"]),
 ).fit(X, y)
 ```
 
-The splitter and the scorer read the key columns from `X`, so they need the
-column names again: `group_by` whenever the estimator has it, `origin` and `dev`
-unless the default names are used.
+The splitter reads the key columns from `X` and never sees the estimator, so it
+needs the column names again: `group_by` whenever the estimator has it, `origin`
+and `dev` unless the default names are used. It validates `X` like `fit` does,
+so several triangles without `group_by` are an error (duplicate cells). The
+scorer takes the key columns from the estimator it scores, also through a
+`Pipeline`. Giving them explicitly is only needed for other estimators, and a
+contradiction with the estimator is an error.
 
 `sample_weight` describes the link ratios in the estimation, so by default all
 test cells count the same in scoring. `make_scorer(..., weighted=True)` passes
@@ -837,7 +839,14 @@ Contract for the key columns:
   origin the lags are consecutive; gaps are an error. The first lag may be 0 or
   1, and origins may start at different lags.
 - `origin` is an integer index of the origin period, e.g. the accident year.
-  Dates are converted at the boundary with helper functions.
+  It is consecutive: the next period is 1 higher. Dates are converted at the
+  boundary with helper functions.
+- Within a group, all origins are observed up to the latest diagonal, unless
+  they have reached the last development lag. Missing rows and period codes such
+  as 20244 and 20251 violate this and are an error in `fit`, in
+  `validate_triangle` and in `DiagonalSplit`.
+- Key columns must not use the names of output columns, nor names that start
+  with an underscore, which are used internally.
 - `origin_length` is the number of development periods per origin period: 1 for
   annual origins with annual development, 4 for annual origins with quarterly
   development.
@@ -856,9 +865,19 @@ in one polars query for all groups. All output frames carry the group columns.
   their weight is 0. This holds for every $\alpha$, because neither the link
   ratio nor its variance is meaningful then;
 - a lag without any link with positive weight: no factor, and an error when a
-  prediction needs it;
+  prediction needs it. The end of development is the later of the last observed
+  lag and the last lag with a factor, so this includes the last lags.
+  `predict(X)` only fails for the cells of `X` that need the missing factor,
+  the methods without `X` fail if any origin needs it;
 - a group without any factor at all: error in `fit`, because every prediction
   would silently equal the latest observed value;
+- a latest value that is zero or negative: warning in `fit`. Chain ladder
+  develops it by multiplication, so the ultimate is zero or negative. Its
+  standard error is NaN, also in the total of its group, because the variance of
+  the model is not defined there;
+- key columns of `X` at prediction time, or of `factors`, with another type
+  than in the training data: converted only between integer types and between
+  string types, an error otherwise. A group 1.7 is not the group 1;
 - an origin in `X` at prediction time that was not in the training data: error.
 
 ## 19. Dependencies

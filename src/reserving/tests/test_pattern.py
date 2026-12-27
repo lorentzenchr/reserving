@@ -181,10 +181,14 @@ def test_override_after_smoothing(taylor_ashe):
         ({"dev": [2], "f": [float("nan")]}, ValueError, "positive finite values"),
         ({"dev": [2], "f": [1.5], "se": [-0.1]}, ValueError, "non-negative values"),
         ({"dev": [2], "f": [1.5], "sigma": [-1.0]}, ValueError, "non-negative"),
-        ({"dev": [None], "f": [1.5]}, ValueError, "no null in the key columns"),
+        ({"dev": [None, 3], "f": [1.5, 1.2]}, ValueError, "no null in the key col"),
         ({"dev": [2, 2], "f": [1.5, 1.6]}, ValueError, "several rows for the same"),
-        ({"dev": ["a"], "f": [1.5]}, TypeError, "cannot be converted"),
-        ({"dev": [2], "f": ["a"]}, TypeError, "cannot be converted"),
+        ({"dev": ["a"], "f": [1.5]}, TypeError, "'dev' of factors has dtype String"),
+        ({"dev": [None], "f": [1.5]}, TypeError, "'dev' of factors has dtype Null"),
+        # A lag of 2.5 is not the lag 2, and 2.0 has to be an integer as well.
+        ({"dev": [2.5], "f": [1.5]}, TypeError, "'dev' of factors has dtype Float64"),
+        ({"dev": [2.0], "f": [1.5]}, TypeError, "'dev' of factors has dtype Float64"),
+        ({"dev": [2], "f": ["a"]}, TypeError, "'f', 'sigma' and 'se' of factors"),
     ],
 )
 def test_invalid_overrides(taylor_ashe, overrides, error, match):
@@ -229,8 +233,14 @@ def test_standard_errors_need_the_uncertainty_of_the_tail(taylor_ashe):
         with pytest.raises(ValueError, match="needs 'sigma' and 'se'") as excinfo:
             cl.predict_ultimate(return_std=True)
         assert "{'dev': 11}" in str(excinfo.value)
+        X = taylor_ashe[0]
+        # Only cells that are developed by the tail need its uncertainty.
+        after_tail = pl.DataFrame({"origin": [3], "dev": [11]})
         with pytest.raises(ValueError, match="needs 'sigma' and 'se'"):
-            cl.predict(taylor_ashe[0], return_std=True)
+            cl.predict(after_tail, return_std=True)
+        before_tail = pl.DataFrame({"origin": [3], "dev": [10]})
+        assert cl.predict(before_tail, return_std=True)[1] > 0
+        assert_allclose(cl.predict(X, return_std=True)[1], 0)
         assert cl.predict_ultimate().height == 10
 
 

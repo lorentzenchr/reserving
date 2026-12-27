@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from abc import ABC, abstractmethod
 from numbers import Integral, Real
 
@@ -205,7 +206,9 @@ class ExponentialDecay(BaseSmoother):
 
     The curve can be used in two ways:
 
-    - As `smoother`, it replaces the estimated factors by the curve.
+    - As `smoother`, it replaces the estimated factors by the curve. This
+      includes factors that are not greater than 1, which then become greater
+      than 1. A warning is issued in that case.
     - As `factor` of a [`Tail`][reserving.Tail], it extrapolates beyond the last
       development lag and gives a tail factor.
 
@@ -252,6 +255,17 @@ class ExponentialDecay(BaseSmoother):
 
     def _smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
         intercept, slope = self._fit(dev, f)
+        not_above_one = np.isfinite(f) & (f <= 1)
+        if not_above_one.any():
+            lags = [int(lag) for lag in dev[not_above_one]]
+            msg = (
+                f"ExponentialDecay replaces {len(lags)} development factor(s) "
+                "that are not greater than 1 by its curve, which is always "
+                "greater than 1. These factors were not used to fit the curve. "
+                f"Their development lags are {lags}. If the claims really "
+                "decrease there, this smoother is not suitable."
+            )
+            warnings.warn(msg, UserWarning, stacklevel=2)
         return 1.0 + np.exp(intercept + slope * dev)
 
     def tail_factor(self, dev: np.ndarray, f: np.ndarray) -> float:

@@ -43,12 +43,24 @@ The rules for a valid triangle are few:
 - The origin period and the development lag are integers. Dates have to be
   converted first, e.g. an accident date to its year, and a valuation date to the
   number of periods since the start of the origin period.
+- The origin period is a consecutive index: the next period is 1 higher. Years
+  such as 2023 and 2024 are fine, quarters coded as 20234 and 20241 are not.
 - Every cell appears once.
 - Within an origin period, the lags are consecutive. They may start at any
   number.
+- All origin periods are observed up to the same valuation date, i.e. their
+  latest cells are on one diagonal. Cumulative claims need a row for every lag
+  up to that date, also for a period without any change: repeat the previous
+  value. Only origin periods at the last development lag may end earlier.
 
 `rs.validate_triangle` checks them and names the offending cells. The estimators
 run the same check in `fit`.
+
+!!! warning "Rows from a database"
+
+    A query that sums claims transactions returns no row for a period without
+    transactions. Fill these rows before fitting. Otherwise an origin period
+    would look younger than it is, which is why this is an error.
 
 ```python exec="1" source="above" result="text" session="guide"
 broken = df.filter(~((pl.col("origin") == 3) & (pl.col("dev") == 4)))
@@ -363,9 +375,7 @@ search = GridSearchCV(
         "smoother": [None, rs.WhittakerHenderson()],
     },
     cv=rs.DiagonalSplit(n_splits=3, group_by="lob"),
-    scoring=rs.make_scorer(
-        mean_absolute_percentage_error, cells="latest", group_by="lob"
-    ),
+    scoring=rs.make_scorer(mean_absolute_percentage_error, cells="latest"),
 )
 search.fit(both.drop("claims"), both["claims"])
 

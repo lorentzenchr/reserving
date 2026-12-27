@@ -14,6 +14,7 @@ from reserving import (
     Tail,
     WhittakerHenderson,
     link_ratios,
+    validate_triangle,
 )
 from reserving.datasets import load_mortgage, load_taylor_ashe
 
@@ -315,9 +316,15 @@ def test_predict_errors(taylor_ashe):
     grouped = X.with_columns(lob=pl.lit(1))
     cl = ChainLadder(group_by="lob").fit(grouped, y)
     assert_allclose(cl.predict(grouped.with_columns(pl.col("lob").cast(pl.Int8))), y)
-    assert_allclose(cl.predict(grouped.with_columns(lob=pl.lit("1"))), y)
-    with pytest.raises(TypeError, match="cannot be converted to the types of the"):
-        cl.predict(grouped.with_columns(lob=pl.lit("motor")))
+    # Only conversions that cannot change a value are done.
+    with pytest.raises(TypeError, match="'lob' of X has dtype String, but the tr"):
+        cl.predict(grouped.with_columns(lob=pl.lit("1")))
+    with pytest.raises(TypeError, match="'lob' of X has dtype Float64, but the"):
+        cl.predict(grouped.with_columns(lob=pl.lit(1.7)))
+    with pytest.raises(TypeError, match="'lob' of X has dtype Boolean, but the"):
+        cl.predict(grouped.with_columns(lob=pl.lit(value=True)))
+    with pytest.raises(ValueError, match="values that cannot be converted to the"):
+        cl.predict(grouped.with_columns(lob=pl.lit(2**40)))
 
 
 # ----------------------------------------------------------------------------
@@ -629,8 +636,8 @@ def test_origin_length():
     )
 
     # With origin_length=1, these cells are not on common diagonals.
-    other = ChainLadder(last_n=4).fit(*xy(df))
-    assert not other.links_["weight"].equals(cl.links_["weight"])
+    with pytest.raises(ValueError, match="origin_length=1 is not the number of"):
+        ChainLadder(last_n=4).fit(*xy(df))
 
 
 # ----------------------------------------------------------------------------
@@ -712,11 +719,216 @@ def test_missing_factor_is_reported_by_predict(taylor_ashe):
     assert row["n_links"] == 0
     assert row["f"] is None
     assert row["volume"] == 0
+    for method in (cl.predict_ultimate, cl.predict_development, cl.predict_cashflow):
+        with pytest.raises(ValueError, match="needs a development factor") as excinfo:
+            method()
+        assert "{'dev': 6}" in str(excinfo.value)
+    assert "can be supplied with the parameter `factors`" in str(excinfo.value)
+
+
+def test_missing_factor_only_matters_for_cells_that_need_it(two_lobs):
+    """`predict` and `score` do not fail for cells that can be predicted."""
+    X, y = two_lobs.drop("claims"), two_lobs["claims"]
+    excluded = (pl.col("dev") == 6) & (pl.col("lob") == "mortgage")
+    weight = X.select(w=pl.when(excluded).then(0.0).otherwise(1.0))["w"]
+    cl = ChainLadder(group_by="lob").fit(X, y, sample_weight=weight)
+    reference = ChainLadder(group_by="lob").fit(X, y)
+
+    # Observed cells.
+    assert_allclose(cl.predict(X), y)
+    assert cl.score(X, y) == 1.0
+    assert_allclose(cl.predict(X, return_std=True)[1], 0)
+
+    def cells(lob, origin, dev):
+        return pl.DataFrame({"lob": [lob], "origin": [origin], "dev": [dev]})
+
+    # The other group is not affected at all.
+    motor = cells("motor", 9, 10)
+    assert_allclose(cl.predict(motor), reference.predict(motor), rtol=RTOL)
+    assert_allclose(
+        cl.predict(motor, return_std=True), reference.predict(motor, return_std=True)
+    )
+    # Origin 2002 of mortgage is at lag 8 and only needs the factor of lag 9, ...
+    late = cells("mortgage", 2002, 9)
+    assert_allclose(cl.predict(late), reference.predict(late), rtol=RTOL)
+    # ... origin 2004 is at lag 6 and does not need the factor of lag 6 either, ...
+    assert_allclose(
+        cl.predict(cells("mortgage", 2004, 9)),
+        reference.predict(cells("mortgage", 2004, 9)),
+        rtol=RTOL,
+    )
+    # ... but origin 2005 is at lag 5 and does.
+    for dev in (6, 9):
+        with pytest.raises(ValueError, match="needs a development factor") as excinfo:
+            cl.predict(cells("mortgage", 2005, dev))
+        assert "{'lob': 'mortgage', 'dev': 6}" in str(excinfo.value)
+    # Results for all origin periods need all factors.
+    with pytest.raises(ValueError, match="needs a development factor"):
+        cl.predict_ultimate()
+
+
+def test_trailing_lag_without_factor_does_not_end_the_development(taylor_ashe):
+    """The end of development is the last observed lag, with or without factor."""
+    X, y = taylor_ashe
+    # The top right link ratio is the only one of lag 10.
+    excluded = (pl.col("origin") == 1) & (pl.col("dev") == 10)
+    weight = X.select(w=pl.when(excluded).then(0.0).otherwise(1.0))["w"]
+    cl = ChainLadder().fit(X, y, sample_weight=weight)
+    assert cl.factors_.filter(dev=10)["f"].item() is None
+    for method in (cl.predict_ultimate, cl.predict_development, cl.predict_cashflow):
+        with pytest.raises(ValueError, match="needs a development factor") as excinfo:
+            method()
+        assert "{'dev': 10}" in str(excinfo.value)
+    with pytest.raises(ValueError, match="needs a development factor"):
+        cl.predict(pl.DataFrame({"origin": [2], "dev": [10]}))
+    # Up to lag 9, everything can be predicted.
+    reference = ChainLadder().fit(X, y)
+    cells = pl.DataFrame({"origin": [2, 5], "dev": [9, 9]})
+    assert_allclose(cl.predict(cells), reference.predict(cells), rtol=RTOL)
+
+    # A given factor closes the gap, here the one that was excluded.
+    f10 = reference.factors_.filter(dev=10).select("dev", "f", "sigma", "se")
+    cl = ChainLadder(factors=f10).fit(X, y, sample_weight=weight)
+    assert_frame_equal(
+        cl.predict_ultimate(total=True, return_std=True),
+        reference.predict_ultimate(total=True, return_std=True),
+        rel_tol=RTOL,
+    )
+    # Several trailing lags without factor.
+    weight = X.select(w=pl.when(pl.col("dev") >= 9).then(0.0).otherwise(1.0))["w"]
+    cl = ChainLadder().fit(X, y, sample_weight=weight)
     with pytest.raises(ValueError, match="needs a development factor") as excinfo:
         cl.predict_ultimate()
-    assert "{'dev': 6}" in str(excinfo.value)
-    with pytest.raises(ValueError, match="needs a development factor"):
-        cl.predict(X)
+    assert "{'dev': 9}" in str(excinfo.value)
+
+
+def test_origin_periods_must_reach_the_latest_diagonal(taylor_ashe):
+    X, y = taylor_ashe
+    df = X.with_columns(claims=y)
+    # E.g. a database that returns no rows for periods without payments.
+    sparse = df.filter(~((pl.col("origin") == 4) & (pl.col("dev") > 5)))
+    with pytest.raises(ValueError, match="must all be observed up to the l") as excinfo:
+        ChainLadder().fit(*xy(sparse))
+    message = str(excinfo.value)
+    assert "{'origin': 4, 'last_dev': 5, 'expected_dev': 7}" in message
+    assert "Rows are missing" in message
+    # Per group.
+    both = stack(a=df, b=sparse)
+    with pytest.raises(ValueError, match="must all be observed up to the l") as excinfo:
+        ChainLadder(group_by="lob").fit(*xy(both))
+    assert "{'lob': 'b', 'origin': 4, 'last_dev': 5, 'expected_dev': 7}" in str(
+        excinfo.value
+    )
+    assert "'lob': 'a'" not in str(excinfo.value)
+
+    # Origin periods that have reached the last development lag may end before
+    # the latest diagonal: a triangle with more origin periods than lags.
+    square = random_triangle(np.random.default_rng(5), 10)
+    trapezoid = square.filter(pl.col("dev") <= 6)
+    ultimate = ChainLadder().fit(*xy(trapezoid)).predict_ultimate()
+    assert ultimate["latest_dev"].to_list() == [6, 6, 6, 6, 6, 5, 4, 3, 2, 1]
+    assert ultimate["reserve"].head(5).to_list() == [0.0] * 5
+    assert ultimate["reserve"].tail(5).min() > 0
+
+
+def test_origin_must_be_a_consecutive_index():
+    """Period codes such as 20244 and 20251 are not on common diagonals."""
+    quarters = random_triangle(np.random.default_rng(3), 8, first_origin=0)
+    code = {i: 10 * (2023 + i // 4) + i % 4 + 1 for i in range(8)}
+    assert list(code.values())[3:5] == [20234, 20241]
+    coded = quarters.with_columns(pl.col("origin").replace_strict(code))
+    with pytest.raises(ValueError, match="is not a consecutive index of origin"):
+        ChainLadder(last_n=4).fit(*xy(coded))
+    with pytest.raises(ValueError, match="is not a consecutive index of origin"):
+        validate_triangle(coded)
+    # A consecutive index may start anywhere.
+    shifted = quarters.with_columns(pl.col("origin") + 2023 * 4)
+    assert_allclose(
+        ChainLadder(last_n=4).fit(*xy(shifted)).factors_["f"],
+        ChainLadder(last_n=4).fit(*xy(quarters)).factors_["f"],
+        rtol=RTOL,
+    )
+
+
+@pytest.mark.parametrize("latest", [0.0, -5000.0])
+def test_latest_value_that_is_not_positive(taylor_ashe, latest):
+    """Chain ladder cannot develop it; this is said and not reported as certain."""
+    X, y = taylor_ashe
+    is_cell = (pl.col("origin") == 10) & (pl.col("dev") == 1)
+    claims = X.select(y=pl.when(is_cell).then(latest).otherwise(y))["y"]
+    with pytest.warns(UserWarning, match="latest observed value of 1 origin") as record:
+        cl = ChainLadder().fit(X, claims)
+    assert len(record) == 1
+    assert f"{{'origin': 10, 'latest_dev': 1, 'latest': {latest}}}" in str(
+        record[0].message
+    )
+    reference = ChainLadder().fit(X, y)
+
+    ultimate = cl.predict_ultimate(return_std=True)
+    row = ultimate.filter(origin=10).row(0, named=True)
+    assert_allclose(row["ultimate"], latest * reference.factors_["f"].product())
+    assert np.isnan(row["std"])
+    # All other origin periods are as usual. The factors do not use this cell.
+    assert_frame_equal(
+        ultimate.filter(pl.col("origin") < 10),
+        reference.predict_ultimate(return_std=True).filter(pl.col("origin") < 10),
+        rel_tol=RTOL,
+    )
+    assert np.isnan(cl.predict_ultimate(total=True, return_std=True)["std"].item())
+    assert np.isfinite(cl.predict_ultimate(total=True)["reserve"].item())
+    cells = pl.DataFrame({"origin": [9, 10, 10], "dev": [5, 1, 3]})
+    std = cl.predict(cells, return_std=True)[1]
+    assert std[0] > 0
+    assert std[1] == 0  # observed
+    assert np.isnan(std[2])
+    development = cl.predict_development(return_std=True)
+    assert development.filter(origin=10, observed=False)["std"].is_nan().all()
+    assert not development.filter(pl.col("origin") < 10)["std"].is_nan().any()
+
+
+def test_no_warning_for_a_fully_developed_origin_that_is_not_positive(taylor_ashe):
+    X, y = taylor_ashe
+    df = X.with_columns(claims=y)
+    nothing = pl.DataFrame(
+        {"origin": [0] * 10, "dev": range(1, 11), "claims": [0.0] * 10}
+    )
+    weight = pl.Series([0.0] * 10 + [1.0] * df.height)
+    cl = ChainLadder().fit(*xy(pl.concat([nothing, df])), sample_weight=weight)
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert_frame_equal(
+        total,
+        ChainLadder().fit(X, y).predict_ultimate(total=True, return_std=True),
+        rel_tol=RTOL,
+    )
+
+
+def test_total_does_not_depend_on_other_groups(taylor_ashe):
+    """Lags that no origin period of a group needs may lack a factor or sigma."""
+    X, y = taylor_ashe
+    df = X.with_columns(claims=y)
+    # Origins 1 to 4 are only known from lag 5 on: lags 2 to 5 have one link
+    # each, from origin 5, and therefore no sigma. Origin 5 is beyond them.
+    run_off = df.filter(pl.col("origin") <= 5).filter(
+        (pl.col("origin") == 5) | (pl.col("dev") >= 5)
+    )
+    alone = ChainLadder().fit(*xy(run_off))
+    assert alone.factors_.filter(pl.col("dev") <= 5)["sigma"].null_count() == 4
+    expected = alone.predict_ultimate(total=True, return_std=True)
+    assert expected["std"].item() > 0
+
+    # One fully developed origin period: nothing to predict.
+    closed = df.filter(origin=1)
+    cl = ChainLadder(group_by="lob").fit(
+        *xy(stack(motor=df, run_off=run_off, closed=closed))
+    )
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert_frame_equal(total.filter(lob="run_off").drop("lob"), expected, rel_tol=RTOL)
+    assert total.filter(lob="closed").select("reserve", "std").row(0) == (0.0, 0.0)
+    assert_frame_equal(
+        total.filter(lob="motor").drop("lob"),
+        ChainLadder().fit(X, y).predict_ultimate(total=True, return_std=True),
+        rel_tol=RTOL,
+    )
 
 
 def test_standard_errors_need_sigma():

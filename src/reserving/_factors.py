@@ -23,18 +23,8 @@ from __future__ import annotations
 
 import polars as pl
 
-from reserving._keys import Keys
+from reserving._keys import Keys, calendar_position
 from reserving._utils import describe_rows, over
-
-
-def calendar_position(keys: Keys, origin_length: int) -> pl.Expr:
-    """Calendar position of a cell in units of development periods.
-
-    Cells on the same diagonal have the same position. The position is only
-    defined up to a constant, which depends on the first development lag.
-    """
-    origin = pl.col(keys.origin).cast(pl.Int64)
-    return origin * origin_length + pl.col(keys.dev).cast(pl.Int64)
 
 
 def restrict_to_last_diagonals(

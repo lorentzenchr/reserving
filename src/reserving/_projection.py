@@ -18,13 +18,18 @@ class Projection:
     Attributes
     ----------
     cells : polars.DataFrame
-        One row per future cell with the key columns, `cumulative` and, if
-        requested, `std`.
+        One row per future cell with the key columns and
+
+        - `cumulative`: the predicted value, null if a development factor that
+          it needs is missing,
+        - `std`, if requested: its standard error. It is null if a `sigma` or
+          `se` that it needs is missing, and NaN if it is not defined because
+          the latest observed value is not positive.
     totals : polars.DataFrame or None
         If standard errors were requested: one row per group with the group
         columns and `std`, the standard error of the sum of all ultimates of the
-        group. It is not the sum of the standard errors per origin, because all
-        origins share the same estimated factors.
+        group, null or NaN as for the cells. It is not the sum of the standard
+        errors per origin, because all origins share the same estimated factors.
     """
 
     cells: pl.DataFrame
@@ -50,6 +55,11 @@ def project(
     starting with zero at the latest observed cell. For the total of a group
     the same recursion is run on the sum over the origin periods.
 
+    The end of development of a group is the later of its last observed lag
+    and its last lag with a factor. Missing factors in between do not raise
+    here: the cells that need them are null, see `Projection`, and the caller
+    decides with `check_complete` which of them matter.
+
     Parameters
     ----------
     latest : polars.DataFrame
@@ -58,20 +68,13 @@ def project(
     factors : polars.DataFrame
         One row per group and development lag with the group columns, the lag
         column, `f`, `sigma` and `se`. The factor of a lag develops the previous
-        lag to this lag. The last lag with a factor is the end of development of
-        its group.
+        lag to this lag.
     keys : Keys
         Names of the key columns.
     alpha : float
         Variance exponent.
     return_std : bool
         Whether to compute standard errors.
-
-    Raises
-    ------
-    ValueError
-        If a factor that is needed for a future cell is missing, or, with
-        `return_std=True`, its sigma or standard error.
     """
     # The recursion is sequential in the development lag but independent across
     # origin periods and groups. It is therefore run on dense arrays of shape
@@ -84,9 +87,6 @@ def project(
 
     first_dev = to_int(latest["latest_dev"].min()) if latest.height > 0 else 0
     factors = factors.filter(pl.col(keys.dev) > first_dev)
-    n_lags = (
-        to_int(factors[keys.dev].max()) - first_dev + 1 if factors.height > 0 else 1
-    )
 
     group = latest["_group"].to_numpy().astype(np.intp)
     start = latest["latest_dev"].to_numpy().astype(np.int64) - first_dev
@@ -95,11 +95,14 @@ def project(
 
     factor_group = factors["_group"].to_numpy().astype(np.intp)
     factor_lag = factors[keys.dev].to_numpy().astype(np.int64) - first_dev
+    # End of development of each group: the later of its last observed lag and
+    # its last lag with a factor. A lag in between may lack a factor.
+    end = np.zeros(n_groups, dtype=np.int64)
+    np.maximum.at(end, group, start)
+    np.maximum.at(end, factor_group, factor_lag)
+    n_lags = int(end.max()) + 1 if n_groups > 0 else 1
     f = np.full((n_groups, n_lags), np.nan)
     f[factor_group, factor_lag] = factors["f"].to_numpy()
-    # Last lag of each group, i.e. its end of development.
-    end = np.zeros(n_groups, dtype=np.int64)
-    np.maximum.at(end, factor_group, factor_lag)
 
     mean = np.full((n_series, n_lags), np.nan)
     if return_std:
@@ -126,15 +129,18 @@ def project(
                 process + estimation + previous_variance * f_lag**2
             )[active]
             # Same recursion for the sum over the origin periods of a group. The
-            # estimation error of the factor is shared by all of them.
+            # estimation error of the factor is shared by all of them. A group
+            # only takes part at the lags that one of its origin periods needs:
+            # the factors of other lags may be missing without harm.
             process_sum = np.bincount(
                 group[active], weights=process[active], minlength=n_groups
             )
             previous_sum = np.bincount(
                 group[active], weights=previous[active], minlength=n_groups
             )
+            group_is_active = np.bincount(group[active], minlength=n_groups) > 0
             total_variance = np.where(
-                lag <= end,
+                group_is_active,
                 total_variance * f[:, lag] ** 2
                 + process_sum
                 + previous_sum**2 * se2[:, lag],
@@ -148,25 +154,101 @@ def project(
     series_index, lag_index = np.nonzero(is_future)
     cells = latest.select(keys.series)[series_index].with_columns(
         pl.Series(keys.dev, lag_index + first_dev).cast(dev_dtype),
-        cumulative=pl.Series(mean[series_index, lag_index]),
-    )
-    _raise_if_missing(
-        cells, keys, column="cumulative", what="a development factor (column 'f')"
+        cumulative=pl.Series(mean[series_index, lag_index]).fill_nan(None),
     )
     if not return_std:
         return Projection(cells=cells, totals=None)
 
+    # The variance of the model is proportional to a power of the previous
+    # value. It says nothing about an origin period that starts at zero or below.
+    undefined = ~(start_value > 0)
     cells = cells.with_columns(
-        std=pl.Series(np.sqrt(variance[series_index, lag_index]))
+        std=_null_or_nan(
+            np.sqrt(variance[series_index, lag_index]), undefined[series_index]
+        )
     )
-    _raise_if_missing(
-        cells,
-        keys,
-        column="std",
-        what="'sigma' and 'se', which are needed for standard errors",
-    )
-    totals = groups.with_columns(std=pl.Series(np.sqrt(total_variance))).drop("_group")
+    has_future = start < end[group]
+    group_undefined = np.bincount(group[undefined & has_future], minlength=n_groups) > 0
+    totals = groups.with_columns(
+        std=_null_or_nan(np.sqrt(total_variance), group_undefined)
+    ).drop("_group")
     return Projection(cells=cells, totals=totals)
+
+
+def _null_or_nan(std: np.ndarray, undefined: np.ndarray) -> pl.Series:
+    """Standard errors with null where they are missing and NaN where undefined."""
+    series = pl.Series("std", std, dtype=pl.Float64).fill_nan(None)
+    return (
+        pl.DataFrame({"std": series, "_undefined": undefined})
+        .select(
+            pl.when("_undefined")
+            .then(pl.lit(float("nan")))
+            .otherwise("std")
+            .alias("std")
+        )
+        .to_series()
+    )
+
+
+def check_complete(
+    cells: pl.DataFrame,
+    keys: Keys,
+    *,
+    return_std: bool,
+    requested: pl.DataFrame | None = None,
+) -> None:
+    """Raise if projected cells lack a value or a requested standard error.
+
+    Parameters
+    ----------
+    cells : polars.DataFrame
+        Cells of a `Projection`.
+    keys : Keys
+        Names of the key columns.
+    return_std : bool
+        Whether the standard errors are needed as well.
+    requested : polars.DataFrame or None
+        Frame with the key columns of the cells that are needed. None means all
+        cells.
+
+    Raises
+    ------
+    ValueError
+        If a factor that a needed cell depends on is missing, or, with
+        `return_std=True`, its sigma or standard error. The message names the
+        first such lag of every group.
+    """
+    columns = {"cumulative": "a development factor (column 'f')"}
+    if return_std:
+        columns["std"] = "'sigma' and 'se', which are needed for standard errors"
+    for column, what in columns.items():
+        missing = cells.filter(pl.col(column).is_null())
+        if requested is not None:
+            # The cause is the first lag without value of the origin periods
+            # that are asked for, which may be before the requested cells.
+            affected = (
+                missing.join(requested, on=keys.cell, how="semi")
+                .select(keys.series)
+                .unique()
+            )
+            missing = missing.join(affected, on=keys.series, how="semi")
+        if missing.height == 0:
+            continue
+        lags = (
+            missing.group_by(keys.groups).agg(pl.col(keys.dev).min())
+            if keys.groups
+            else missing.select(pl.col(keys.dev).min())
+        )
+        msg = (
+            f"The prediction needs {what} for every development lag from the "
+            "latest observed cell to the predicted one. The end of development "
+            "is the later of the last observed lag and the last lag with a "
+            "factor. The following lag (and possibly later ones) has none or it "
+            f"cannot be estimated:{describe_rows(lags.sort(keys.lag))}\n"
+            "Factors, 'sigma' and 'se' can be supplied with the parameter "
+            "`factors`."
+        )
+        raise ValueError(msg)
 
 
 def _group_index(
@@ -189,24 +271,3 @@ def _with_group_index(
     if not keys.groups:
         return df.with_columns(_group=pl.lit(0, dtype=pl.UInt32))
     return df.join(groups, on=keys.groups, how="left")
-
-
-def _raise_if_missing(
-    cells: pl.DataFrame, keys: Keys, *, column: str, what: str
-) -> None:
-    """Raise if a projected value is missing and name the lags that caused it."""
-    missing = cells.filter(pl.col(column).is_null() | pl.col(column).is_nan())
-    if missing.height == 0:
-        return
-    # The first missing lag per group is the cause, later ones only follow.
-    lags = (
-        missing.group_by(keys.groups).agg(pl.col(keys.dev).min())
-        if keys.groups
-        else (missing.select(pl.col(keys.dev).min()))
-    )
-    msg = (
-        f"The prediction needs {what} for every development lag up to the end of "
-        "development. It is missing or not estimable for the following lag (and "
-        f"possibly later ones):{describe_rows(lags.sort(keys.lag))}"
-    )
-    raise ValueError(msg)

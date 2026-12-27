@@ -228,10 +228,47 @@ def test_exponential_decay_ignores_factors_not_above_one():
     expected = ExponentialDecay().tail_factor(dev, f)
     f_with_noise = f.copy()
     f_with_noise[3] = 0.98
-    smoothed = ExponentialDecay().smooth(dev, f_with_noise, np.ones_like(f))
-    # The curve is fitted to the other factors and replaces this one, too.
+    # The curve is fitted to the other factors and replaces this one, too. As
+    # this turns a decrease into an increase, the smoother warns.
+    with pytest.warns(UserWarning, match=r"replaces 1 development factor.*\[5\]"):
+        smoothed = ExponentialDecay().smooth(dev, f_with_noise, np.ones_like(f))
     assert_allclose(smoothed, f, rtol=1e-10)
+    # For a tail factor, leaving such factors out is the common practice.
     assert_allclose(ExponentialDecay().tail_factor(dev, f_with_noise), expected)
+
+
+def test_exponential_decay_warns_once_for_all_groups():
+    """Claims that develop downwards cannot be smoothed by a decay towards 1."""
+    pattern = np.cumprod([1.0, 1.40, 1.10, 0.975, 0.945, 0.975, 1.0, 0.995])
+    rows = [
+        (lob, origin, dev + 1, scale * pattern[dev] * (1 + 0.001 * (origin % 3 - 1)))
+        for lob, scale in (("a", 1000.0), ("b", 50.0))
+        for origin in range(8)
+        for dev in range(8 - origin)
+    ]
+    df = pl.DataFrame(rows, schema=["lob", "origin", "dev", "claims"], orient="row")
+    X, y = df.drop("claims"), df["claims"]
+    raw = ChainLadder(group_by="lob").fit(X, y)
+    assert (raw.factors_.filter(lob="a")["f"] < 1).sum() >= 3
+    with pytest.warns(UserWarning) as record:
+        cl = ChainLadder(group_by="lob", smoother=ExponentialDecay()).fit(X, y)
+    assert len(record) == 1
+    message = str(record[0].message)
+    assert "ExponentialDecay replaces" in message
+    assert "For group {'lob': 'a'}." in message
+    assert "There are 1 more warnings of this kind" in message
+    # The warning is about a change of direction: from lag 3 on, the claims
+    # decrease, but the smoothed factors let them increase.
+    late = pl.col("latest_dev").is_between(3, 5)
+    assert raw.predict_ultimate().filter(late)["reserve"].max() < 0
+    assert cl.predict_ultimate().filter(late)["reserve"].min() > 0
+    # Without groups, the message has no group.
+    one = df.filter(lob="a").drop("lob")
+    with pytest.warns(UserWarning) as record:
+        ChainLadder(smoother=ExponentialDecay()).fit(one.drop("claims"), one["claims"])
+    assert len(record) == 1
+    assert "For group" not in str(record[0].message)
+    assert "more warnings" not in str(record[0].message)
 
 
 def test_exponential_decay_errors():

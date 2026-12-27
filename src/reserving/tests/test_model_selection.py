@@ -5,6 +5,7 @@ import polars as pl
 import pytest
 import sklearn
 from numpy.testing import assert_allclose
+from sklearn.compose import TransformedTargetRegressor
 from sklearn.metrics import (
     mean_absolute_error,
     mean_absolute_percentage_error,
@@ -12,6 +13,7 @@ from sklearn.metrics import (
     r2_score,
 )
 from sklearn.model_selection import GridSearchCV, cross_val_score, cross_validate
+from sklearn.pipeline import Pipeline
 
 from reserving import (
     ChainLadder,
@@ -20,6 +22,7 @@ from reserving import (
     make_scorer,
     to_incremental,
 )
+from reserving._model_selection import _key_parameters
 from reserving.datasets import load_mortgage, load_taylor_ashe
 
 from ._helpers import random_triangle, stack
@@ -171,6 +174,81 @@ def test_diagonal_split_errors(taylor_ashe):
         list(DiagonalSplit().split(X.to_numpy()))
 
 
+def _ragged_triangles(rng: np.random.Generator) -> pl.DataFrame:
+    """Groups of different size whose origin periods start at any lag."""
+    rows = []
+    for group in range(int(rng.integers(1, 4))):
+        n = int(rng.integers(3, 9))
+        for origin in range(n):
+            first = int(rng.integers(1, max(2, n - origin)))
+            cumulative = 0.0
+            for dev in range(1, n - origin + 1):
+                cumulative += rng.uniform(50, 150) * 0.6**dev
+                if dev >= first:
+                    rows.append((group, origin, dev, cumulative))
+    return pl.DataFrame(rows, schema=["lob", "origin", "dev", "claims"], orient="row")
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_test_cells_of_ragged_triangles_can_be_predicted(seed):
+    """Origin periods that start late leave gaps in the lags with a factor."""
+    df = _ragged_triangles(np.random.default_rng(seed))
+    X, y = df.drop("claims"), df["claims"]
+    n_splits = 0
+    for params in ({"n_splits": 1}, {"n_splits": 2}, {"n_splits": 2, "test_size": 2}):
+        try:
+            splits = list(DiagonalSplit(**params, group_by="lob").split(X))
+        except ValueError as error:
+            assert "has an empty training or test set" in str(error)
+            continue
+        for train, test in splits:
+            n_splits += 1
+            cl = ChainLadder(group_by="lob").fit(X[train], y[train])
+            assert np.isfinite(cl.predict(X[test])).all()
+            # No cell is tested that the model was trained on.
+            assert np.intersect1d(train, test).size == 0
+    # Guard against a test that tests nothing.
+    assert n_splits > 0 or df.height < 12
+
+
+def test_group_without_link_is_left_out_of_a_split(taylor_ashe):
+    """E.g. a line of business that is too young at the time of an early split."""
+    X, y = taylor_ashe
+    df = X.with_columns(claims=y)
+    # The young triangle has its first diagonal where the old one has its 8th.
+    young = df.filter(pl.col("origin") >= 8)
+    both = stack(old=df, young=young)
+    X, y = both.drop("claims"), both["claims"]
+    assert both.filter(lob="young").height == 6
+    splits = list(DiagonalSplit(n_splits=2, group_by="lob").split(X))
+    in_train = [X[train]["lob"].unique().sort().to_list() for train, _ in splits]
+    in_test = [X[test]["lob"].unique().sort().to_list() for _, test in splits]
+    # In the first split, the young group has a single diagonal in the training
+    # data: no link, no factor, no model.
+    assert in_train == [["old"], ["old", "young"]]
+    assert in_test == [["old"], ["old", "young"]]
+    for train, test in splits:
+        cl = ChainLadder(group_by="lob").fit(X[train], y[train])
+        assert np.isfinite(cl.predict(X[test])).all()
+
+
+def test_diagonal_split_validates_the_triangle(taylor_ashe, two_lobs):
+    """The same rules as in `fit`, so that mistakes show up before any fit."""
+    X, _ = two_lobs
+    # Several triangles without group_by.
+    with pytest.raises(ValueError, match="duplicate cells") as excinfo:
+        list(DiagonalSplit().split(X))
+    assert "DiagonalSplit needs the columns that identify them as group_by" in str(
+        excinfo.value
+    )
+    X, _ = taylor_ashe
+    sparse = X.filter(~((pl.col("origin") == 4) & (pl.col("dev") > 5)))
+    with pytest.raises(ValueError, match="must all be observed up to the latest"):
+        list(DiagonalSplit().split(sparse))
+    with pytest.raises(ValueError, match="must be consecutive integers"):
+        list(DiagonalSplit().split(X.filter(pl.col("dev") != 2)))
+
+
 def test_diagonal_split_repr():
     assert repr(DiagonalSplit(2, group_by="lob")) == (
         "DiagonalSplit(n_splits=2, test_size=1, origin='origin', dev='dev', "
@@ -299,6 +377,82 @@ def test_scorer_aggregation_by_other_column(backtest):
         scorer(cl, X_test, y_test)
 
 
+def test_scorer_takes_the_key_columns_from_the_estimator(backtest, two_lobs):
+    cl, X_test, y_test, frame = backtest
+    expected = -mean_absolute_error(frame["actual"], frame["predicted"])
+    for kwargs in ({}, {"group_by": "lob"}, {"group_by": ["lob"], "origin": "origin"}):
+        scorer = make_scorer(mean_absolute_error, **kwargs)
+        assert_allclose(scorer(cl, X_test, y_test), expected)
+    # Latest cells and increments are per origin period of a group.
+    latest = frame.filter(pl.col("dev") == pl.col("dev").max().over("lob", "origin"))
+    assert_allclose(
+        make_scorer(mean_absolute_error, cells="latest")(cl, X_test, y_test),
+        -mean_absolute_error(latest["actual"], latest["predicted"]),
+    )
+    assert make_scorer(mean_absolute_error, scale="incremental")(
+        cl, X_test, y_test
+    ) == make_scorer(mean_absolute_error, scale="incremental", group_by="lob")(
+        cl, X_test, y_test
+    )
+
+    # A contradiction is an error instead of a score of something else.
+    for kwargs, message in (
+        (
+            {"group_by": []},
+            r"made with group_by=\[\], but the estimator has group_by='lob'",
+        ),
+        ({"group_by": "dev2"}, "made with group_by='dev2', but the estimator has"),
+        ({"origin": "uw"}, "made with origin='uw', but the estimator has origin='ori"),
+        ({"dev": "lag"}, "made with dev='lag', but the estimator has dev='dev'"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            make_scorer(mean_absolute_error, **kwargs)(cl, X_test, y_test)
+
+    # Other column names than the default ones.
+    X, y = two_lobs
+    renamed = X.rename({"origin": "uw", "dev": "lag", "lob": "company"})
+    train, test = next(
+        iter(
+            DiagonalSplit(1, origin="uw", dev="lag", group_by="company").split(renamed)
+        )
+    )
+    other = ChainLadder(origin="uw", dev="lag", group_by="company")
+    other.fit(renamed[train], y[train])
+    reference = ChainLadder(group_by="lob").fit(X[train], y[train])
+    scorer = make_scorer(mean_absolute_error, scale="incremental", cells="latest")
+    assert_allclose(
+        scorer(other, renamed[test], y[test]), scorer(reference, X[test], y[test])
+    )
+
+
+def test_scorer_finds_the_estimator_in_wrappers(backtest, two_lobs):
+    cl, X_test, y_test, _ = backtest
+    scorer = make_scorer(mean_absolute_error, cells="latest")
+    expected = scorer(cl, X_test, y_test)
+    X, y = two_lobs
+    train, _ = next(iter(DiagonalSplit(1, test_size=2, group_by="lob").split(X)))
+    pipeline = Pipeline([("model", ChainLadder(group_by="lob"))])
+    pipeline.fit(X[train], y[train])
+    assert_allclose(scorer(pipeline, X_test, y_test), expected)
+    transformed = TransformedTargetRegressor(ChainLadder(group_by="lob"))
+    transformed.fit(X[train], y[train])
+    assert_allclose(scorer(transformed, X_test, y_test), expected)
+    search = GridSearchCV(
+        ChainLadder(group_by="lob"),
+        {"alpha": [1.0]},
+        cv=DiagonalSplit(1, group_by="lob"),
+        scoring=scorer,
+    ).fit(X[train], y[train])
+    assert_allclose(scorer(search, X_test, y_test), expected)
+    # A pipeline without an estimator of this package.
+    assert _key_parameters(Pipeline([("model", "passthrough")])) is None
+    assert _key_parameters(Pipeline([("a", Pipeline([("b", cl)]))])) == {
+        "origin": "origin",
+        "dev": "dev",
+        "group_by": "lob",
+    }
+
+
 def test_scorer_errors(backtest):
     cl, X_test, y_test, _ = backtest
     with pytest.raises(TypeError, match="metric must be callable"):
@@ -309,6 +463,12 @@ def test_scorer_errors(backtest):
         make_scorer(mean_absolute_error, scale="paid")
     with pytest.raises(ValueError, match="reserved"):
         make_scorer(mean_absolute_error, origin="f")
+    with pytest.raises(TypeError, match="origin must be a column name"):
+        make_scorer(mean_absolute_error, origin=1)
+    with pytest.raises(TypeError, match="dev must be a column name"):
+        make_scorer(mean_absolute_error, dev=2.0)
+    with pytest.raises(ValueError, match=r"\['_region'\] in by start with an under"):
+        make_scorer(mean_absolute_error, by=["origin", "_region"])
     # Without the group column, cells cannot be identified.
     with pytest.raises(ValueError, match="y has 3 elements, but X has"):
         make_scorer(mean_absolute_error, group_by="lob")(cl, X_test, y_test[:3])

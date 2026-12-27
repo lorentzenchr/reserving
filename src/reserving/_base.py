@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from numbers import Integral
 
 import numpy as np
 import polars as pl
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.utils.validation import check_is_fitted
 
-from reserving._factors import calendar_position
-from reserving._keys import Keys, make_keys
-from reserving._projection import Projection
+from reserving._keys import Keys, calendar_position, make_keys
+from reserving._projection import Projection, check_complete
 from reserving._utils import aggregate, describe_rows, join, to_int
-from reserving._validation import as_float_series, check_cells, check_key_columns
+from reserving._validation import (
+    as_float_series,
+    cast_keys,
+    check_cells,
+    check_diagonals,
+    check_key_columns,
+    check_origin_length,
+)
 
 
 class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
@@ -57,11 +62,7 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         return make_keys(self.origin, self.dev, self.group_by)
 
     def _check_origin_length(self) -> None:
-        if not isinstance(self.origin_length, Integral) or self.origin_length < 1:
-            msg = (
-                f"origin_length must be a positive integer, got {self.origin_length!r}."
-            )
-            raise ValueError(msg)
+        check_origin_length(self.origin_length)
 
     def _check_input(self, X, y, sample_weight) -> pl.DataFrame:
         """Validate the training data and return it as a frame of cells.
@@ -78,6 +79,7 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             msg = "X has no rows."
             raise ValueError(msg)
         check_cells(X, keys)
+        check_diagonals(X, keys, origin_length=self.origin_length)
         value = as_float_series(y, name="y", length=X.height)
         if sample_weight is None:
             weight = pl.Series("weight", np.ones(X.height))
@@ -126,7 +128,8 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             Cells to predict, with the same key columns as in `fit`.
         return_std : bool, default=False
             Whether to return the standard error of the prediction as well. It
-            is zero for cells of the training data.
+            is zero for cells of the training data, and NaN for an origin period
+            whose latest observed value is not positive.
 
         Returns
         -------
@@ -140,20 +143,19 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         ValueError
             If a cell cannot be predicted: its origin period is not in the
             training data, or it lies before the first observed lag of its
-            origin period, or beyond the end of development.
+            origin period, or beyond the end of development, or a development
+            factor that it needs is missing. Cells that are not asked for do not
+            matter.
         """
         check_is_fitted(self)
         keys = self._keys()
         check_key_columns(X, keys)
-        schema = self.cells_.schema
-        try:
-            query = X.select(pl.col(c).cast(schema[c]) for c in keys.cell)
-        except pl.exceptions.PolarsError as exc:
-            msg = (
-                "The key columns of X cannot be converted to the types of the "
-                f"training data, {dict(self.cells_.select(keys.cell).schema)}."
-            )
-            raise TypeError(msg) from exc
+        query = cast_keys(
+            X,
+            dict(self.cells_.select(keys.cell).schema),
+            name="X",
+            reference="the training data",
+        )
 
         unknown = query.join(self.latest_, on=keys.series, how="anti")
         if unknown.height > 0:
@@ -166,6 +168,9 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             raise ValueError(msg)
 
         projection = self._project(return_std=return_std).cells
+        # Only the requested cells have to be predictable. A missing factor
+        # elsewhere, e.g. in another group, does not matter.
+        check_complete(projection, keys, return_std=return_std, requested=query)
         result = join(query, self.cells_, on=keys.cell)
         result = join(result, projection, on=keys.cell).with_columns(
             cumulative=pl.coalesce("value", "cumulative")
@@ -208,12 +213,19 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             - `cumulative`: cumulative claims, observed or predicted,
             - `incremental`: change of `cumulative` since the previous lag. For
               the first lag of an origin period, it equals `cumulative`.
-            - `std`: standard error of `cumulative`, zero for observed cells.
-              Only if `return_std` is True.
+            - `std`: standard error of `cumulative`, zero for observed cells
+              and NaN for an origin period whose latest observed value is not
+              positive. Only if `return_std` is True.
+
+        Raises
+        ------
+        ValueError
+            If a development factor is missing that a future cell needs.
         """
         check_is_fitted(self)
         keys = self._keys()
         projection = self._project(return_std=return_std).cells
+        check_complete(projection, keys, return_std=return_std)
         observed = self.cells_.select(*keys.cell, cumulative="value").with_columns(
             observed=pl.lit(value=True)
         )
@@ -263,10 +275,19 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             - `ultimate`: predicted ultimate claims,
             - `reserve`: `ultimate` minus `latest`,
             - `std`: standard error of prediction, only if `return_std` is True.
+              It is NaN where the latest observed value of an origin period
+              with future cells is not positive, also for the total of its
+              group: the variance of the model is not defined there.
+
+        Raises
+        ------
+        ValueError
+            If a development factor is missing that a future cell needs.
         """
         check_is_fitted(self)
         keys = self._keys()
         projection = self._project(return_std=return_std)
+        check_complete(projection.cells, keys, return_std=return_std)
         last_cells = (
             projection.cells.sort(keys.cell)
             .group_by(keys.series, maintain_order=True)

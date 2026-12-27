@@ -5,28 +5,36 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-# Column names that the package uses in its own output frames. Key columns must
-# not use them, otherwise outputs would have ambiguous or duplicate columns.
+import polars as pl
+
+# Column names that the package uses in its output frames or internally. Key
+# columns must not use them, otherwise frames would have ambiguous or duplicate
+# columns. Internal helper columns start with an underscore, and all such names
+# are reserved as well, see `make_keys`.
 RESERVED_NAMES = frozenset(
     {
         "calendar",
         "cumulative",
+        "expected_dev",
         "exposure",
         "f",
         "f_raw",
         "f_smooth",
         "increment",
         "incremental",
+        "last_dev",
         "latest",
         "latest_dev",
         "link_ratio",
         "n_links",
         "observed",
         "previous",
+        "rate",
         "reserve",
         "residual",
         "se",
         "sigma",
+        "sigma2",
         "source",
         "std",
         "ultimate",
@@ -102,12 +110,28 @@ def make_keys(origin: str, dev: str, group_by: str | Sequence[str] | None) -> Ke
     if len(set(names)) != len(names):
         msg = f"origin, dev and group_by must be different columns, got {names}."
         raise ValueError(msg)
-    reserved = sorted(RESERVED_NAMES.intersection(names))
+    reserved = sorted(name for name in names if is_reserved(name))
     if reserved:
         msg = (
-            f"The column names {reserved} are reserved for the output of this "
-            "package and cannot be used as origin, dev or group_by columns. "
+            f"The column names {reserved} are reserved for this package and "
+            "cannot be used as origin, dev or group_by columns: it uses them in "
+            "its output, and names that start with an underscore internally. "
             "Please rename them."
         )
         raise ValueError(msg)
     return Keys(origin=origin, dev=dev, group_by=groups)
+
+
+def calendar_position(keys: Keys, origin_length: int) -> pl.Expr:
+    """Calendar position of a cell in units of development periods.
+
+    Cells on the same diagonal have the same position. The position is only
+    defined up to a constant, which depends on the first development lag.
+    """
+    origin = pl.col(keys.origin).cast(pl.Int64)
+    return origin * origin_length + pl.col(keys.dev).cast(pl.Int64)
+
+
+def is_reserved(name: str) -> bool:
+    """Whether a column name is reserved for this package."""
+    return name in RESERVED_NAMES or name.startswith("_")

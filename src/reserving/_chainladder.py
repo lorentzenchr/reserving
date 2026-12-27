@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from numbers import Integral, Real
 
 import polars as pl
@@ -235,6 +236,22 @@ class ChainLadder(BaseDevelopmentEstimator):
         -------
         self : ChainLadder
             The fitted estimator.
+
+        Raises
+        ------
+        ValueError
+            If `X` is not a valid triangle, see
+            [`validate_triangle`][reserving.validate_triangle], or if a link
+            with positive weight starts from a value that is not positive.
+
+        Warns
+        -----
+        UserWarning
+            If the latest observed value of an origin period with future cells
+            is not positive. Its ultimate is then zero or negative, and its
+            standard error is NaN. Also if the smoother replaces factors that
+            it could not use, see
+            [`ExponentialDecay`][reserving.ExponentialDecay].
         """
         keys = self._keys()
         alpha, tail = self._check_params()
@@ -280,6 +297,7 @@ class ChainLadder(BaseDevelopmentEstimator):
             residual=standardised_residuals(links, rates, keys, alpha=alpha),
         )
         self._store_cells(cells)
+        self._warn_if_latest_is_not_positive()
         return self
 
     def _check_params(self) -> tuple[float, Tail | None]:
@@ -349,6 +367,29 @@ class ChainLadder(BaseDevelopmentEstimator):
             f"cells that are used{where}"
         )
         raise ValueError(msg)
+
+    def _warn_if_latest_is_not_positive(self) -> None:
+        """Warn about origin periods that are developed from zero or below.
+
+        Chain ladder multiplies the latest observed value with the factors. A
+        value of zero stays zero, and the variance of the model is not defined.
+        """
+        keys = self._keys()
+        not_positive = self.latest_.filter(pl.col("latest") <= 0)
+        if not_positive.height == 0:
+            return
+        future = self._project(return_std=False).cells.select(keys.series).unique()
+        not_positive = not_positive.join(future, on=keys.series, how="semi")
+        if not_positive.height == 0:
+            return
+        msg = (
+            f"The latest observed value of {not_positive.height} origin period(s) "
+            "is not positive. Chain ladder multiplies it with the development "
+            "factors, so the ultimate of such an origin period is zero or "
+            "negative, and its standard error is not defined (NaN):"
+            f"{describe_rows(not_positive.sort(keys.series))}"
+        )
+        warnings.warn(msg, UserWarning, stacklevel=3)
 
     def _project(self, *, return_std: bool) -> Projection:
         keys = self._keys()

@@ -8,6 +8,7 @@ columns of `ChainLadder.factors_`.
 
 from __future__ import annotations
 
+import warnings
 from numbers import Real
 
 import numpy as np
@@ -16,6 +17,7 @@ import polars as pl
 from reserving._keys import Keys
 from reserving._tail import Tail
 from reserving._utils import aggregate, describe_rows, group_slices, join
+from reserving._validation import cast_keys
 
 
 def apply_smoother(factors: pl.DataFrame, smoother, keys: Keys) -> pl.DataFrame:
@@ -25,13 +27,29 @@ def apply_smoother(factors: pl.DataFrame, smoother, keys: Keys) -> pl.DataFrame:
     f_raw = factors["f_raw"].to_numpy()
     volume = factors["volume"].to_numpy()
     smoothed = np.full(factors.height, np.nan)
-    for group, rows in group_slices(factors, keys.groups):
-        try:
-            smoothed[rows] = smoother.smooth(dev[rows], f_raw[rows], volume[rows])
-        except ValueError as exc:
-            where = f" for group {group}" if group else ""
-            msg = f"Smoothing the development factors failed{where}: {exc}"
-            raise ValueError(msg) from exc
+    # Warnings of the smoother are collected and reported once, with the group.
+    noted: list[tuple[dict, str]] = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for group, rows in group_slices(factors, keys.groups):
+            n_before = len(caught)
+            try:
+                smoothed[rows] = smoother.smooth(dev[rows], f_raw[rows], volume[rows])
+            except ValueError as exc:
+                where = f" for group {group}" if group else ""
+                msg = f"Smoothing the development factors failed{where}: {exc}"
+                raise ValueError(msg) from exc
+            noted.extend((group, str(w.message)) for w in caught[n_before:])
+    if noted:
+        group, message = noted[0]
+        where = f" For group {group}." if group else ""
+        more = (
+            f" There are {len(noted) - 1} more warnings of this kind for other "
+            "groups or lags."
+            if len(noted) > 1
+            else ""
+        )
+        warnings.warn(f"{message}{where}{more}", UserWarning, stacklevel=3)
     return factors.with_columns(
         f_smooth=pl.Series(smoothed, dtype=pl.Float64).fill_nan(None)
     ).with_columns(
@@ -71,20 +89,27 @@ def apply_overrides(
         raise ValueError(msg)
     on_groups = [g for g in keys.groups if g in overrides.columns]
     on = [*on_groups, keys.dev]
-    schema = factors.schema
+    # Key columns are only converted if no value can change: a lag of 2.5 must
+    # not become the lag 2.
+    converted_keys = cast_keys(
+        overrides,
+        {c: factors.schema[c] for c in on},
+        name="factors",
+        reference="the training data",
+    )
     try:
-        overrides = overrides.select(
-            *[pl.col(c).cast(schema[c]) for c in on],
-            *[
-                pl.col(c).cast(pl.Float64).alias(f"_{c}")
-                if c in overrides.columns
-                else pl.lit(None, dtype=pl.Float64).alias(f"_{c}")
-                for c in ("f", "sigma", "se")
-            ],
-        ).filter(pl.col("_f").is_not_null())
+        values = overrides.select(
+            pl.col(c).cast(pl.Float64).alias(f"_{c}")
+            if c in overrides.columns
+            else pl.lit(None, dtype=pl.Float64).alias(f"_{c}")
+            for c in ("f", "sigma", "se")
+        )
     except pl.exceptions.PolarsError as exc:
-        msg = "The columns of factors cannot be converted to the required types."
+        msg = "The columns 'f', 'sigma' and 'se' of factors must be numeric."
         raise TypeError(msg) from exc
+    overrides = pl.concat([converted_keys, values], how="horizontal").filter(
+        pl.col("_f").is_not_null()
+    )
 
     invalid = overrides.filter(
         ~(pl.col("_f").is_finite() & (pl.col("_f") > 0))

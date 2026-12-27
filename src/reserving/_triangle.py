@@ -310,6 +310,8 @@ def to_incremental(
     -------
     polars.DataFrame
         `df` in unchanged row order with incremental claims in column `value`.
+        A column of unsigned integers, e.g. claim counts, becomes Int64, because
+        increments can be negative.
 
     See Also
     --------
@@ -326,5 +328,9 @@ def to_incremental(
     [10.0, 5.0, 12.0]
     """
     keys = _checked_keys(df, origin, dev, group_by, value)
-    previous = pl.col(value).shift(1).over(keys.series, order_by=keys.dev)
-    return df.with_columns(pl.col(value) - previous.fill_null(0))
+    cumulative = pl.col(value)
+    if df.schema[value].is_unsigned_integer():
+        # Increments can be negative, which unsigned integers cannot hold.
+        cumulative = cumulative.cast(pl.Int64)
+    previous = cumulative.shift(1).over(keys.series, order_by=keys.dev)
+    return df.with_columns(cumulative - previous.fill_null(0))

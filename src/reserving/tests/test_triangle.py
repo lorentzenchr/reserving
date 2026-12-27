@@ -72,6 +72,19 @@ def test_cumulative_incremental_round_trip(grouped):
     assert_frame_equal(cumulative, grouped, abs_tol=1e-12)
 
 
+@pytest.mark.parametrize("dtype", [pl.UInt8, pl.UInt32, pl.UInt64])
+def test_incremental_of_unsigned_integers(dtype):
+    """Claim counts, e.g. from `pl.len()`, are unsigned. Increments may decrease."""
+    df = pl.DataFrame(
+        {"origin": [1, 1, 1, 2], "dev": [1, 2, 3, 1], "n": [5, 3, 4, 7]},
+        schema_overrides={"n": dtype},
+    )
+    incremental = to_incremental(df, "n")
+    assert incremental["n"].to_list() == [5, -2, 1, 7]
+    assert incremental["n"].dtype == pl.Int64
+    assert to_cumulative(incremental, "n")["n"].to_list() == [5, 3, 4, 7]
+
+
 def test_link_ratios(grouped):
     result = link_ratios(grouped, "claims", group_by="lob")
     assert result.columns == [*grouped.columns, "previous", "link_ratio"]
