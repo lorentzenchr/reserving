@@ -1,5 +1,12 @@
 # reserving
 
+| | |
+| --- | --- |
+| CI/CD | [![CI](https://github.com/lorentzenchr/reserving/actions/workflows/ci.yml/badge.svg)](https://github.com/lorentzenchr/reserving/actions/workflows/ci.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lorentzenchr/reserving/badge)](https://scorecard.dev/viewer/?uri=github.com/lorentzenchr/reserving) |
+| Docs | [![Docs](https://github.com/lorentzenchr/reserving/actions/workflows/docs.yml/badge.svg)](https://lorentzenchr.github.io/reserving/) |
+| Package | [![PyPI - Version](https://img.shields.io/pypi/v/reserving.svg?logo=pypi&label=PyPI&logoColor=gold)](https://pypi.org/project/reserving/) [![PyPI - Downloads](https://img.shields.io/pypi/dm/reserving.svg?color=blue&label=Downloads&logo=pypi&logoColor=gold)](https://pypi.org/project/reserving/) [![PyPI - Python Version](https://img.shields.io/pypi/pyversions/reserving.svg?logo=python&label=Python&logoColor=gold)](https://pypi.org/project/reserving/) |
+| Meta | [![Pixi](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/prefix-dev/pixi/main/assets/badge/v0.json)](https://pixi.sh) [![Hatch project](https://img.shields.io/badge/%F0%9F%A5%9A-Hatch-4051b5.svg)](https://github.com/pypa/hatch) [![linting - Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff) [![types - Mypy](https://img.shields.io/badge/types-Mypy-blue.svg)](https://github.com/python/mypy) [![License - MIT](https://img.shields.io/badge/license-MIT-9400d3.svg)](https://spdx.org/licenses/MIT.html) |
+
 Claims reserving for non-life insurance in Python: chain ladder with the standard
 errors of Mack, built on [polars](https://pola.rs) and
 [scikit-learn](https://scikit-learn.org).
