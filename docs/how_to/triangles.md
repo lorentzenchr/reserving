@@ -30,11 +30,35 @@ print(df.head(3))
   such as 2023 and 2024 are fine, quarters coded as 20234 and 20241 are not.
 - Every cell appears once.
 - Within an origin period, the lags are consecutive. They may start at any
-  number.
+  number, see [below](#the-first-development-lag).
 - All origin periods are observed up to the same valuation date, i.e. their
   latest cells are on one diagonal. Cumulative claims need a row for every lag
   up to that date, also for a period without any change: repeat the previous
   value. Only origin periods at the last development lag may end earlier.
+
+## The first development lag
+
+The package does not prescribe whether the lags start at 0 or at 1. It takes the
+first lag from the data.
+
+- **This documentation and the data sets of the package start at 1.** Lag 1 is
+  the first development period of an origin period, lag 2 the second, and so
+  on. If origin and development periods have the same length, lag 1 is the
+  state at the end of the origin period.
+- **Any other start works as well**, e.g. 0, or a later lag if the first
+  periods are not available. Only two things matter: the lags of an origin
+  period are consecutive, and the same lag means the same age for all origin
+  periods of a triangle.
+- **Where you name a lag, it is in your numbering**: `start_dev` of a smoother,
+  the column `dev` of a frame of `factors`, and the cells passed to `predict`.
+- **The factor of a lag develops the previous lag to this lag.** With lags
+  from 1 on, the first factor is that of lag 2. With lags from 0 on, it is that
+  of lag 1.
+
+The calendar period in the output of `predict_development` and
+`predict_cashflow` does not depend on the numbering of the lags. It is
+`origin * origin_length` plus the number of lags since the first one, so the
+first cell of origin period 2020 has the calendar period 2020 for yearly lags.
 
 ## Check a triangle
 
@@ -94,7 +118,7 @@ rng = np.random.default_rng(0)
 rows = []
 for year in range(3):  # 3 accident years, observed for 12, 8 and 4 quarters
     cumulative = 0.0
-    for quarter in range(12 - 4 * year):
+    for quarter in range(1, 13 - 4 * year):  # the lags start at 1
         cumulative += 100 * 0.8**quarter * rng.uniform(0.9, 1.1)
         rows.append((year, quarter, cumulative))
 quarterly = pl.DataFrame(rows, schema=["origin", "dev", "claims"], orient="row")
@@ -104,4 +128,5 @@ by_quarter.fit(quarterly.select("origin", "dev"), quarterly["claims"])
 print(by_quarter.predict_cashflow().head(3))
 ```
 
-Calendar period 12 is the first quarter after the latest diagonal.
+The latest diagonal is calendar period 11, so calendar period 12 is the first
+quarter after it.

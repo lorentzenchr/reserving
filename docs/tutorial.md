@@ -28,6 +28,12 @@ df = load_taylor_ashe()
 print(df.head(4))
 ```
 
+The lags are counted from 1: `dev = 1` is the first development year of an origin
+year, i.e. its state at the end of that year. This is the numbering of the data
+sets of the package and of this documentation. Your data may count from 0 or
+from any other number, see
+[Prepare and check a triangle](how_to/triangles.md#the-first-development-lag).
+
 The familiar wide form is one function call away:
 
 ```python exec="1" source="above" result="text" session="tutorial"

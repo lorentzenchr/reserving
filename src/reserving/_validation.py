@@ -305,7 +305,8 @@ def validate_triangle(
     origin : str, default="origin"
         Column with the origin period, e.g. the accident year, as integer.
     dev : str, default="dev"
-        Column with the development lag as integer.
+        Column with the development lag as integer. The first lag may be any
+        integer, e.g. 1 or 0.
     group_by : str, list of str or None, default=None
         Columns that identify independent triangles, e.g. the line of business.
     origin_length : int, default=1

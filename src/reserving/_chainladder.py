@@ -66,7 +66,9 @@ class ChainLadder(BaseDevelopmentEstimator):
         integer.
     dev : str, default="dev"
         Column of `X` with the development lag as integer. The lags of an
-        origin period must be consecutive.
+        origin period must be consecutive. The first lag is taken from the
+        data: it may be 1, as in the data sets of this package, 0 or any
+        other integer.
     group_by : str, list of str or None, default=None
         Columns of `X` that identify independent triangles, e.g. the line of
         business. Every group gets its own factors.
