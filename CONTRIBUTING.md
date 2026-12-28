@@ -192,7 +192,7 @@ on every push to `main`:
 - `pixi run test-cov` in all four test environments on Linux, and in `py315` on
   macOS and Windows.
 
-Three more workflows:
+Four more workflows:
 
 - [docs.yml](.github/workflows/docs.yml) builds the documentation on every push
   to `main` and deploys it to GitHub Pages, in two versions: `dev/` shows the
@@ -204,10 +204,21 @@ Three more workflows:
 - [scorecard.yml](.github/workflows/scorecard.yml) runs the
   [OpenSSF Scorecard](https://scorecard.dev) weekly and on every push to `main`.
   The results are public.
+- [codeql.yml](.github/workflows/codeql.yml) scans the Python code and the
+  workflows with CodeQL, weekly, on every pull request and on every push to
+  `main`. Findings appear under *Security → Code scanning*.
 
 All actions are pinned by commit, with the version as comment, e.g.
 `actions/checkout@3d3c42e... # v7.0.1`. Dependabot proposes updates once a
 month in one pull request, see [.github/dependabot.yml](.github/dependabot.yml).
+
+Two rulesets protect the repository, see *Settings → Rules → Rulesets*:
+
+- `main`: the default branch cannot be deleted or force-pushed, and its history
+  is linear. Use `git pull --rebase` if `main` has moved on GitHub.
+- `release tags`: tags `v*` cannot be changed or deleted.
+
+Vulnerabilities are reported in private, see [SECURITY.md](SECURITY.md).
 
 ## Release
 
