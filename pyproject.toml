@@ -48,7 +48,7 @@ dynamic = ["version"]
 "Homepage" = "https://github.com/lorentzenchr/reserving"
 "Documentation" = "https://lorentzenchr.github.io/reserving/"
 "Source" = "https://github.com/lorentzenchr/reserving"
-"Changelog" = "https://lorentzenchr.github.io/reserving/release_notes/"
+"Changelog" = "https://lorentzenchr.github.io/reserving/stable/release_notes/"
 "Tracker" = "https://github.com/lorentzenchr/reserving/issues"
 
 [tool]
@@ -173,6 +173,7 @@ markdown-exec = ">=1.13"
 [tool.pixi.feature.docs.tasks]
 docs = { cmd = "zensical serve", description = "Serve the documentation locally with live reload" }
 docs-build = { cmd = "zensical build --clean --strict", description = "Build the documentation into site/, fail on warnings" }
+docs-site = { cmd = "python tools/build_docs_site.py", description = "Build the site as deployed, with the versions dev/ and stable/, into site/" }
 
 [tool.pixi.feature.jupyter.dependencies]
 jupyterlab = ">=4.2.5"
@@ -216,6 +217,8 @@ py315 = ["py315", "test"]
 addopts = [
   "--doctest-modules",
   "--ignore=docs",
+  "--ignore=studies",
+  "--ignore=tools",
 ]
 doctest_optionflags = [
   "NORMALIZE_WHITESPACE",

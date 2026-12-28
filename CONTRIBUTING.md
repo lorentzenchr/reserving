@@ -24,6 +24,7 @@ uses the right environment and installs or updates it first if needed.
 | `pixi run check` | Check formatting, lint and types without changing files, as CI does |
 | `pixi run docs` | Serve the documentation at <http://127.0.0.1:8000> with live reload |
 | `pixi run docs-build` | Build the documentation into `site/`, fail on warnings, as CI does |
+| `pixi run docs-site` | Build the site as deployed, with the versions `dev/` and `stable/` |
 | `pixi run build` | Build sdist and wheel into `dist/` and validate them |
 | `pixi run version` | Print the package version |
 | `pixi run lab` | Start JupyterLab |
@@ -191,8 +192,11 @@ on every push to `main`:
 Three more workflows:
 
 - [docs.yml](.github/workflows/docs.yml) builds the documentation on every push
-  to `main` and deploys it to GitHub Pages, i.e. the site shows the state of
-  `main`.
+  to `main` and deploys it to GitHub Pages, in two versions: `dev/` shows the
+  state of `main`, `stable/` the latest release, built from its tag. Addresses
+  without version are forwarded to `stable/`, and to `dev/` before the first
+  release. See [tools/build_docs_site.py](tools/build_docs_site.py);
+  `pixi run docs-site` builds the same site locally.
 - [release.yml](.github/workflows/release.yml), see [Release](#release).
 - [scorecard.yml](.github/workflows/scorecard.yml) runs the
   [OpenSSF Scorecard](https://scorecard.dev) weekly and on every push to `main`.
@@ -223,10 +227,13 @@ nowhere else. Between releases, `main` carries a development version such as
 
 ### One-time setup
 
-Needed once, before the first release.
+Needed once, before the first release. Steps 1, 2 and 4 are done; they are kept
+here as a record of the settings.
 
-1. Check that the name `reserving` is free on [PyPI](https://pypi.org/project/reserving/).
-2. On PyPI, go to *Your account → Publishing* and add a pending trusted publisher:
+1. The project [reserving](https://pypi.org/project/reserving/) exists on PyPI.
+   The name was reserved in 2024 with the placeholder version `0.0.dev0`.
+2. On PyPI, in the settings of the project under *Publishing*, a trusted
+   publisher is added:
 
    | Field | Value |
    |---|---|
@@ -238,7 +245,8 @@ Needed once, before the first release.
 
 3. On GitHub, go to *Settings → Environments* and create an environment named
    `pypi`. Optionally add yourself as required reviewer; every upload to PyPI then
-   waits for your approval.
+   waits for your approval. Without this step, GitHub creates the environment
+   at the first release, without a reviewer.
 4. For the documentation, go to *Settings → Pages* and set *Source* to
    "GitHub Actions". Until then, the workflow `docs.yml` fails at its deploy job.
 
@@ -330,6 +338,11 @@ The example releases version 0.1.0.
    git commit -am "MNT start development of 0.2"
    git push
    ```
+
+   This push also rebuilds the documentation, which now finds the new tag:
+   `stable/` becomes the documentation of version 0.1.0, and `dev/` that of
+   `main`. Check <https://lorentzenchr.github.io/reserving/stable/>. To update
+   the site without a commit, run `gh workflow run docs.yml`.
 
 ### If something goes wrong
 

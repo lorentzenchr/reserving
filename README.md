@@ -65,17 +65,16 @@ The package is young. Version 0.1 contains chain ladder and what belongs to it.
 
 ## Documentation
 
-The documentation is at <https://lorentzenchr.github.io/reserving/>:
+The documentation is at <https://lorentzenchr.github.io/reserving/>, for the
+latest release and for the
+[development version](https://lorentzenchr.github.io/reserving/dev/):
 
-- [Tutorial](https://lorentzenchr.github.io/reserving/tutorial/): a first
-  reserve, step by step.
+- Tutorial: a first reserve, step by step.
 - How-to guides for single tasks, e.g. many triangles at once or model
   selection.
-- Explanation: the model, what smoothing can and cannot do, and the
-  [design of the API](https://lorentzenchr.github.io/reserving/explanation/api_design/)
-  with what is planned.
-- [API reference](https://lorentzenchr.github.io/reserving/api/) and
-  [release notes](https://lorentzenchr.github.io/reserving/release_notes/).
+- Explanation: the model, what smoothing can and cannot do, and the design of
+  the API with what is planned.
+- API reference and release notes.
 
 `pixi run docs` serves it locally.
 

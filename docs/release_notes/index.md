@@ -5,6 +5,11 @@ versions are listed on the page of their minor version.
 
 - [Version 0.1](0.1.md), not released yet
 
+The documentation exists in two versions: for the
+[latest release](https://lorentzenchr.github.io/reserving/stable/) and for the
+[development version](https://lorentzenchr.github.io/reserving/dev/), which
+describes changes that are not released yet.
+
 ## Version numbers
 
 Versions are numbered `major.minor.patch`. As long as the major version is 0,

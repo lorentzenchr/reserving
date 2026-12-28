@@ -2,6 +2,9 @@ name: Docs
 
 # Builds the documentation and deploys it to GitHub Pages, on every push to
 # main. Pull requests build it in ci.yml, without deploying.
+# The site has two versions, see tools/build_docs_site.py: dev/ is built from
+# main, stable/ from the tag of the latest release. Before the first release,
+# there is only dev/.
 # Needs once: Settings → Pages → Source "GitHub Actions".
 
 on:
@@ -26,10 +29,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # All tags, to find the latest release for the stable version.
+          fetch-depth: 0
       - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           cache: true
-      - run: pixi run docs-build
+      - run: pixi run docs-site
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site/
