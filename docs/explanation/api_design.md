@@ -314,8 +314,8 @@ polars frame:
 
 | Method | Rows | Columns besides the keys |
 |---|---|---|
-| `predict_development(return_std=False)` | Every cell of every origin up to the end of development | `calendar`, `observed`, `cumulative`, `incremental`, `std` |
-| `predict_ultimate(total=False, return_std=False)` | One per origin, or one per group with `total=True` | `latest_dev`, `latest`, `ultimate`, `reserve`, `std` |
+| `predict_development(return_std=False)` | Every cell of every origin up to the end of development | `calendar`, `observed`, `cumulative`, `incremental`, `std` and its parts |
+| `predict_ultimate(total=False, return_std=False)` | One per origin, or one per group with `total=True` | `latest_dev`, `latest`, `ultimate`, `reserve`, `std` and its parts |
 | `predict_cashflow()` | One per future calendar period | `incremental` |
 
 - **`total` exists because standard errors are not additive.** The reserves of
@@ -432,6 +432,14 @@ closed formula of Mack (1993).
 The recursion is preferred over the closed formula because it only needs `f`,
 `sigma` and `se` per lag. It therefore also works for tail factors, overrides and
 smoothed factors, and it yields a standard error for every future cell.
+
+**Decision: the frames return the two parts of `std` as columns.** With
+`return_std=True` they have `std`, `std_process` (the term of $\hat\sigma_j$) and
+`std_parameter` (the term of $\operatorname{se}(\hat f_j)$), with
+$\text{std}^2 = \text{std\_process}^2 + \text{std\_parameter}^2$. Columns were
+preferred over a further parameter: the parts cost nothing to compute, and a
+frame is easily reduced with `select`. `predict` returns `std` only, as it
+returns arrays.
 
 **Where no estimator exists, the choice is explicit:**
 
@@ -1015,7 +1023,7 @@ Version 0.1 implements:
 |---|---|---|
 | [§4], [§17] | Long frames; `validate_triangle`, `triangle_summary`, `to_wide`, `to_long`, `to_cumulative`, `to_incremental`, `link_ratios`; two data sets | Helpers for dates and for individual claims |
 | [§5]–[§8] | `ChainLadder` with `alpha`, `last_n`, `sample_weight`, `group_by`, `origin_length`, overrides; all `predict_*` methods | |
-| [§9] | Standard errors of Mack (1993, 1999), per origin and total | Bootstrap |
+| [§9] | Standard errors of Mack (1993, 1999), per origin and total, split into process and parameter error | Bootstrap |
 | [§10] | `WhittakerHenderson`, `ExponentialDecay`, `Tail` with a number or a curve | Other curves, e.g. inverse power |
 | [§11] | `DiagonalSplit`, `make_scorer` | A `backtest` function that returns predictions |
 | [§12]–[§14] | Several measures through `group_by`; frequency-severity variant B by hand | `LinkRatioRegressor`, `ExposureMethod`, `FrequencySeverity` |

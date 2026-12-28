@@ -203,17 +203,18 @@ class ChainLadder(BaseDevelopmentEstimator):
     │ 4   ┆ 1.457413 ┆ 204.854126 ┆ 0.052809 │
     └─────┴──────────┴────────────┴──────────┘
 
-    The total reserve with its standard error, as in Mack (1993):
+    The total reserve with its standard error, as in Mack (1993), and the parts
+    of the standard error that are due to process and to parameter error:
 
     >>> cl.predict_ultimate(total=True, return_std=True)
-    shape: (1, 4)
-    ┌────────────┬──────────┬──────────┬──────────┐
-    │ latest     ┆ ultimate ┆ reserve  ┆ std      │
-    │ ---        ┆ ---      ┆ ---      ┆ ---      │
-    │ f64        ┆ f64      ┆ f64      ┆ f64      │
-    ╞════════════╪══════════╪══════════╪══════════╡
-    │ 3.435809e7 ┆ 5.3039e7 ┆ 1.8681e7 ┆ 2.4471e6 │
-    └────────────┴──────────┴──────────┴──────────┘
+    shape: (1, 6)
+    ┌────────────┬──────────┬──────────┬──────────┬─────────────┬───────────────┐
+    │ latest     ┆ ultimate ┆ reserve  ┆ std      ┆ std_process ┆ std_parameter │
+    │ ---        ┆ ---      ┆ ---      ┆ ---      ┆ ---         ┆ ---           │
+    │ f64        ┆ f64      ┆ f64      ┆ f64      ┆ f64         ┆ f64           │
+    ╞════════════╪══════════╪══════════╪══════════╪═════════════╪═══════════════╡
+    │ 3.435809e7 ┆ 5.3039e7 ┆ 1.8681e7 ┆ 2.4471e6 ┆ 1.8783e6    ┆ 1.5685e6      │
+    └────────────┴──────────┴──────────┴──────────┴─────────────┴───────────────┘
     """
 
     def __init__(

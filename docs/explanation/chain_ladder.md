@@ -82,6 +82,24 @@ periods, the same recursion runs on the sum. The standard errors of the origin
 periods do not simply add up, because all of them use the same estimated
 factors. For `alpha=1`, the result equals the closed formula of Mack (1993).
 
+### Process and parameter error
+
+The two terms in the bracket are the two parts of the standard error, and each
+part follows the recursion with its own term alone. The package returns both
+next to `std`, with `std**2 == std_process**2 + std_parameter**2`:
+
+| Column | Term | Meaning | In a total |
+|---|---|---|---|
+| `std_process` | $\hat\sigma_j^2 / \hat C_{i,j-1}^{\alpha}$ | Process error: the random variation of the future claims around their expected value. It would remain if the factors were known exactly. | The origin periods are independent, so the squares add up. |
+| `std_parameter` | $\operatorname{se}(\hat f_j)^2$ | Parameter error: the estimation error of the factors. | All origin periods share the factors, so it is larger than the root of the sum of squares. |
+
+The split tells where the uncertainty comes from. A triangle with more origin
+periods has more link ratios per factor, which reduces the parameter error. The
+process error of an origin period stays as it is: it belongs to the future, not
+to the data.
+
+### Factors without an estimate of their uncertainty
+
 Some factors have no estimate of their uncertainty. The package then says so
 instead of assuming a value:
 

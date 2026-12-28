@@ -61,8 +61,9 @@ Model selection by backtesting works with `GridSearchCV` of scikit-learn, see
 
 The package is young. Version 0.1 contains chain ladder and what belongs to it.
 
-- Standard errors are those of Mack: they measure the uncertainty of the
-  ultimate over the whole remaining development, not the one-year risk.
+- Standard errors are those of Mack, with their split into process and
+  parameter error: they measure the uncertainty of the ultimate over the whole
+  remaining development, not the one-year risk.
 - The reserve is the ultimate minus the latest observed value. For paid claims
   this is the total outstanding amount, for incurred claims the IBNR reserve.
 - Triangles in one frame are independent of each other. There are no totals

@@ -6,7 +6,7 @@ how these are averaged, and whether single factors are replaced by judgement.
 ```python exec="1" session="factors"
 import polars as pl
 
-pl.Config.set_tbl_width_chars(110)
+pl.Config.set_tbl_width_chars(115)
 pl.Config.set_tbl_cols(-1)
 pl.Config.set_tbl_rows(12)
 pl.Config.set_float_precision(4)

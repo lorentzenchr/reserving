@@ -48,6 +48,8 @@ RESERVED_NAMES = frozenset(
         "slope",
         "source",
         "std",
+        "std_parameter",
+        "std_process",
         "ultimate",
         "value",
         "volume",

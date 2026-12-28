@@ -14,7 +14,7 @@ from sklearn.utils import Tags
 from sklearn.utils.validation import check_is_fitted
 
 from reserving._keys import Keys, calendar_position, make_keys
-from reserving._projection import Projection, check_complete
+from reserving._projection import STD_COLUMNS, Projection, check_complete
 from reserving._utils import aggregate, check_bool, describe_rows, join, to_int
 from reserving._validation import (
     as_float_series,
@@ -230,7 +230,8 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         Parameters
         ----------
         return_std : bool, default=False
-            Whether to add the standard error of the cumulative claims.
+            Whether to add the standard error of the cumulative claims and its
+            two parts.
 
         Returns
         -------
@@ -248,6 +249,8 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             - `std`: standard error of `cumulative`, zero for observed cells
               and NaN for an origin period whose latest observed value is not
               positive. Only if `return_std` is True.
+            - `std_process`, `std_parameter`: the two parts of `std`, see
+              `predict_ultimate`. Only if `return_std` is True.
 
         Raises
         ------
@@ -263,12 +266,12 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             observed=pl.lit(value=True)
         )
         if return_std:
-            observed = observed.with_columns(std=pl.lit(0.0))
+            observed = observed.with_columns(pl.lit(0.0).alias(c) for c in STD_COLUMNS)
         future = projection.with_columns(observed=pl.lit(value=False))
         previous = pl.col("cumulative").shift(1).over(keys.series)
         columns = [*keys.cell, "calendar", "observed", "cumulative", "incremental"]
         if return_std:
-            columns.append("std")
+            columns.extend(STD_COLUMNS)
         return (
             pl.concat([observed, future.select(observed.columns)])
             .sort(keys.cell)
@@ -294,10 +297,10 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             If False, return one row per origin period. If True, return the
             total over all origin periods, as one row per group.
         return_std : bool, default=False
-            Whether to add the standard error of prediction. It is the same for
-            the ultimate and for the reserve. The standard error of a total is
-            not the sum of the standard errors of the origin periods, because
-            they share the same estimated factors.
+            Whether to add the standard error of prediction and its two parts.
+            They are the same for the ultimate and for the reserve. The
+            standard error of a total is not the sum of the standard errors of
+            the origin periods, because they share the same estimated factors.
 
         Returns
         -------
@@ -313,6 +316,18 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
               It is NaN where the latest observed value of an origin period
               with future cells is not positive, also for the total of its
               group: the variance of the model is not defined there.
+            - `std_process`: the part of `std` that is due to the random
+              variation of the future claims around their expected value
+              (process error). Only if `return_std` is True.
+            - `std_parameter`: the part of `std` that is due to the estimation
+              error of the development factors (parameter error). Only if
+              `return_std` is True.
+
+            The parts are independent, `std**2` equals
+            `std_process**2 + std_parameter**2`. In a total, the squares of
+            `std_process` of the origin periods add up. Those of
+            `std_parameter` do not, because the origin periods share the
+            estimated factors.
 
         Raises
         ------
@@ -339,8 +354,9 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         if not total:
             columns = [*keys.series, "latest_dev", "latest", "ultimate", "reserve"]
             if return_std:
-                per_origin = per_origin.with_columns(pl.col("std").fill_null(0.0))
-                columns.append("std")
+                # An origin period without future cells has no row to join.
+                per_origin = per_origin.with_columns(pl.col(STD_COLUMNS).fill_null(0.0))
+                columns.extend(STD_COLUMNS)
             return per_origin.select(columns)
 
         totals = aggregate(

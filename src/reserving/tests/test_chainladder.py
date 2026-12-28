@@ -19,7 +19,14 @@ from reserving import (
 )
 from reserving.datasets import load_mortgage, load_taylor_ashe
 
-from ._helpers import manual_fit, random_triangle, stack, to_array
+from ._helpers import (
+    STD,
+    assert_std_is_the_sum_of_its_parts,
+    manual_fit,
+    random_triangle,
+    stack,
+    to_array,
+)
 
 RTOL = 1e-12
 
@@ -181,7 +188,7 @@ def test_predict_is_consistent_with_predict_development(two_lobs):
     development = cl.predict_development(return_std=True)
     assert development.columns == [
         *["lob", "origin", "dev", "calendar", "observed"],
-        *["cumulative", "incremental", "std"],
+        *["cumulative", "incremental", "std", "std_process", "std_parameter"],
     ]
     assert development.equals(development.sort("lob", "origin", "dev"))
     # Every origin period is developed to the last lag of its group.
@@ -189,7 +196,7 @@ def test_predict_is_consistent_with_predict_development(two_lobs):
     assert development.filter(lob="mortgage").height == 9 * 9
     assert development["observed"].sum() == two_lobs.height
     assert_frame_equal(
-        development.drop("std"), cl.predict_development(), check_exact=True
+        development.drop(STD), cl.predict_development(), check_exact=True
     )
 
     query = development.sample(fraction=1.0, shuffle=True, seed=5)
@@ -199,8 +206,11 @@ def test_predict_is_consistent_with_predict_development(two_lobs):
     assert_allclose(cl.predict(query), query["cumulative"], rtol=0)
 
     future = development.filter(~pl.col("observed"))
-    assert (future["std"] > 0).all()
-    assert (development.filter("observed")["std"] == 0).all()
+    observed = development.filter("observed")
+    for column in STD:
+        assert (future[column] > 0).all()
+        assert (observed[column] == 0).all()
+    assert_std_is_the_sum_of_its_parts(development)
 
 
 def test_predict_is_the_recursive_one_step_prediction(taylor_ashe):
@@ -217,38 +227,45 @@ def test_predict_ultimate(two_lobs):
     cl = ChainLadder(group_by="lob").fit(*xy(two_lobs))
     result = cl.predict_ultimate(return_std=True)
     assert result.columns == [
-        *["lob", "origin", "latest_dev", "latest", "ultimate", "reserve", "std"]
+        *["lob", "origin", "latest_dev", "latest", "ultimate", "reserve"],
+        *["std", "std_process", "std_parameter"],
     ]
     assert result.height == 10 + 9
     assert result.equals(result.sort("lob", "origin"))
-    assert_frame_equal(result.drop("std"), cl.predict_ultimate(), check_exact=True)
+    assert_frame_equal(result.drop(STD), cl.predict_ultimate(), check_exact=True)
     assert_allclose(result["reserve"], result["ultimate"] - result["latest"])
 
     development = cl.predict_development(return_std=True)
     last = development.filter(pl.col("dev") == pl.col("dev").max().over("lob"))
     assert_allclose(result["ultimate"], last["cumulative"], rtol=0)
-    assert_allclose(result["std"], last["std"], rtol=0)
+    for column in STD:
+        assert_allclose(result[column], last[column], rtol=0)
+    assert_std_is_the_sum_of_its_parts(result)
 
     # The oldest origin period of each group is fully developed.
     oldest = result.filter(pl.col("origin").is_in([1, 2001]))
     assert oldest["reserve"].to_list() == [0.0, 0.0]
-    assert oldest["std"].to_list() == [0.0, 0.0]
+    for column in STD:
+        assert oldest[column].to_list() == [0.0, 0.0]
 
     total = cl.predict_ultimate(total=True, return_std=True)
-    assert total.columns == ["lob", "latest", "ultimate", "reserve", "std"]
+    assert total.columns == ["lob", "latest", "ultimate", "reserve", *STD]
     assert total["lob"].to_list() == ["mortgage", "motor"]
     sums = result.group_by("lob").agg(pl.col("latest", "ultimate", "reserve").sum())
-    assert_frame_equal(total.drop("std"), sums.sort("lob"), rel_tol=RTOL)
+    assert_frame_equal(total.drop(STD), sums.sort("lob"), rel_tol=RTOL)
     assert_frame_equal(
-        total.drop("std"), cl.predict_ultimate(total=True), check_exact=True
+        total.drop(STD), cl.predict_ultimate(total=True), check_exact=True
     )
+    assert_std_is_the_sum_of_its_parts(total)
+    by_lob = result.group_by("lob")
+    root_sum_of_squares = by_lob.agg((pl.col(STD) ** 2).sum().sqrt()).sort("lob")
+    plain_sum = by_lob.agg(pl.col(STD).sum()).sort("lob")
+    # The process errors of the origin periods are independent.
+    assert_allclose(total["std_process"], root_sum_of_squares["std_process"], rtol=RTOL)
     # Origin periods share the estimated factors and are positively correlated.
-    root_sum_of_squares = result.group_by("lob").agg((pl.col("std") ** 2).sum().sqrt())
-    assert (total["std"] > root_sum_of_squares.sort("lob")["std"]).all()
-    assert (
-        total["std"]
-        < result.group_by("lob").agg(pl.col("std").sum()).sort("lob")["std"]
-    ).all()
+    for column in ("std", "std_parameter"):
+        assert (total[column] > root_sum_of_squares[column]).all()
+        assert (total[column] < plain_sum[column]).all()
 
 
 @pytest.mark.parametrize("tail", [None, Tail(1.03, se=0.01, sigma=20.0)])
@@ -401,7 +418,7 @@ def test_scale_equivariance(triangle, alpha):
     assert_frame_equal(
         a.links_, b.links_.with_columns(pl.col("previous") / 1000), rel_tol=1e-8
     )
-    for column in ("ultimate", "reserve", "std"):
+    for column in ("ultimate", "reserve", *STD):
         assert_allclose(
             b.predict_ultimate(return_std=True)[column],
             a.predict_ultimate(return_std=True)[column] * 1000,
@@ -877,14 +894,15 @@ def test_latest_value_that_is_not_positive(taylor_ashe, latest):
     ultimate = cl.predict_ultimate(return_std=True)
     row = ultimate.filter(origin=10).row(0, named=True)
     assert_allclose(row["ultimate"], latest * reference.factors_["f"].product())
-    assert np.isnan(row["std"])
+    assert all(np.isnan(row[column]) for column in STD)
     # All other origin periods are as usual. The factors do not use this cell.
     assert_frame_equal(
         ultimate.filter(pl.col("origin") < 10),
         reference.predict_ultimate(return_std=True).filter(pl.col("origin") < 10),
         rel_tol=RTOL,
     )
-    assert np.isnan(cl.predict_ultimate(total=True, return_std=True)["std"].item())
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert all(np.isnan(total[column].item()) for column in STD)
     assert np.isfinite(cl.predict_ultimate(total=True)["reserve"].item())
     cells = pl.DataFrame({"origin": [9, 10, 10], "dev": [5, 1, 3]})
     std = cl.predict(cells, return_std=True)[1]
@@ -892,8 +910,9 @@ def test_latest_value_that_is_not_positive(taylor_ashe, latest):
     assert std[1] == 0  # observed
     assert np.isnan(std[2])
     development = cl.predict_development(return_std=True)
-    assert development.filter(origin=10, observed=False)["std"].is_nan().all()
-    assert not development.filter(pl.col("origin") < 10)["std"].is_nan().any()
+    for column in STD:
+        assert development.filter(origin=10, observed=False)[column].is_nan().all()
+        assert not development.filter(pl.col("origin") < 10)[column].is_nan().any()
 
 
 def test_no_warning_for_a_fully_developed_origin_that_is_not_positive(taylor_ashe):

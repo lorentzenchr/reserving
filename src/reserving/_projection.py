@@ -10,6 +10,10 @@ import polars as pl
 from reserving._keys import Keys
 from reserving._utils import describe_rows, to_int
 
+# Columns of standard errors: the standard error of prediction and its two
+# parts, with std^2 = std_process^2 + std_parameter^2.
+STD_COLUMNS = ("std", "std_process", "std_parameter")
+
 
 @dataclass(frozen=True)
 class Projection:
@@ -22,14 +26,22 @@ class Projection:
 
         - `cumulative`: the predicted value, null if a development factor that
           it needs is missing,
-        - `std`, if requested: its standard error. It is null if a `sigma` or
-          `se` that it needs is missing, and NaN if it is not defined because
-          the latest observed value is not positive.
+        - `std`, if requested: its standard error of prediction,
+        - `std_process`, if requested: the part of `std` from the random
+          variation of the future claims,
+        - `std_parameter`, if requested: the part of `std` from the estimation
+          error of the factors, with std^2 = std_process^2 + std_parameter^2.
+
+        `std_process` is null if a `sigma` that it needs is missing,
+        `std_parameter` if an `se` is missing, and `std` if one of the two is.
+        All three are NaN if they are not defined because the latest observed
+        value is not positive.
     totals : polars.DataFrame or None
         If standard errors were requested: one row per group with the group
-        columns and `std`, the standard error of the sum of all ultimates of the
-        group, null or NaN as for the cells. It is not the sum of the standard
-        errors per origin, because all origins share the same estimated factors.
+        columns and the same three columns for the sum of all ultimates of the
+        group, null or NaN as for the cells. The process errors of the origin
+        periods are independent, so their variances add up. The parameter
+        errors do not, because all origins share the same estimated factors.
     """
 
     cells: pl.DataFrame
@@ -54,6 +66,10 @@ def project(
 
     starting with zero at the latest observed cell. For the total of a group
     the same recursion is run on the sum over the origin periods.
+
+    The recursion is run separately for its two parts, which add up to the
+    above: the process variance with the term of sigma_j, and the parameter
+    variance with the term of se(f_j).
 
     The end of development of a group is the later of its last observed lag
     and its last lag with a factor. Missing factors in between do not raise
@@ -110,8 +126,10 @@ def project(
         se2 = np.full((n_groups, n_lags), np.nan)
         sigma2[factor_group, factor_lag] = factors["sigma"].to_numpy() ** 2
         se2[factor_group, factor_lag] = factors["se"].to_numpy() ** 2
-        variance = np.full((n_series, n_lags), np.nan)
-        total_variance = np.zeros(n_groups)
+        process_variance = np.full((n_series, n_lags), np.nan)
+        parameter_variance = np.full((n_series, n_lags), np.nan)
+        total_process_variance = np.zeros(n_groups)
+        total_parameter_variance = np.zeros(n_groups)
 
     for lag in range(1, n_lags):
         active = (start < lag) & (lag <= end[group])
@@ -120,15 +138,18 @@ def project(
         f_lag = f[group, lag]
         mean[active, lag] = (f_lag * previous)[active]
         if return_std:
-            previous_variance = np.where(is_first_step, 0.0, variance[:, lag - 1])
             # sigma^2 * C^2 / C^alpha, written without division.
             with np.errstate(divide="ignore", invalid="ignore"):
                 process = sigma2[group, lag] * np.abs(previous) ** (2.0 - alpha)
             estimation = se2[group, lag] * previous**2
-            variance[active, lag] = (
-                process + estimation + previous_variance * f_lag**2
-            )[active]
+            for variance, step in (
+                (process_variance, process),
+                (parameter_variance, estimation),
+            ):
+                previous_variance = np.where(is_first_step, 0.0, variance[:, lag - 1])
+                variance[active, lag] = (step + previous_variance * f_lag**2)[active]
             # Same recursion for the sum over the origin periods of a group. The
+            # process errors of the origin periods are independent, the
             # estimation error of the factor is shared by all of them. A group
             # only takes part at the lags that one of its origin periods needs:
             # the factors of other lags may be missing without harm.
@@ -139,12 +160,16 @@ def project(
                 group[active], weights=previous[active], minlength=n_groups
             )
             group_is_active = np.bincount(group[active], minlength=n_groups) > 0
-            total_variance = np.where(
+            total_process_variance = np.where(
                 group_is_active,
-                total_variance * f[:, lag] ** 2
-                + process_sum
+                total_process_variance * f[:, lag] ** 2 + process_sum,
+                total_process_variance,
+            )
+            total_parameter_variance = np.where(
+                group_is_active,
+                total_parameter_variance * f[:, lag] ** 2
                 + previous_sum**2 * se2[:, lag],
-                total_variance,
+                total_parameter_variance,
             )
 
     lags = np.arange(n_lags)
@@ -163,30 +188,44 @@ def project(
     # value. It says nothing about an origin period that starts at zero or below.
     undefined = ~(start_value > 0)
     cells = cells.with_columns(
-        std=_null_or_nan(
-            np.sqrt(variance[series_index, lag_index]), undefined[series_index]
+        _std_columns(
+            process_variance[series_index, lag_index],
+            parameter_variance[series_index, lag_index],
+            undefined[series_index],
         )
     )
     has_future = start < end[group]
     group_undefined = np.bincount(group[undefined & has_future], minlength=n_groups) > 0
     totals = groups.with_columns(
-        std=_null_or_nan(np.sqrt(total_variance), group_undefined)
+        _std_columns(total_process_variance, total_parameter_variance, group_undefined)
     ).drop("_group")
     return Projection(cells=cells, totals=totals)
 
 
-def _null_or_nan(std: np.ndarray, undefined: np.ndarray) -> pl.Series:
-    """Standard errors with null where they are missing and NaN where undefined."""
-    series = pl.Series("std", std, dtype=pl.Float64).fill_nan(None)
+def _std_columns(
+    process_variance: np.ndarray, parameter_variance: np.ndarray, undefined: np.ndarray
+) -> list[pl.Series]:
+    """The columns `STD_COLUMNS`: null where missing and NaN where undefined."""
+    variances = (
+        process_variance + parameter_variance,
+        process_variance,
+        parameter_variance,
+    )
+    # A missing sigma or se has left NaN in the variance.
+    columns = {
+        name: pl.Series(np.sqrt(variance), dtype=pl.Float64).fill_nan(None)
+        for name, variance in zip(STD_COLUMNS, variances, strict=True)
+    }
     return (
-        pl.DataFrame({"std": series, "_undefined": undefined})
+        pl.DataFrame(columns)
+        .with_columns(_undefined=pl.Series(undefined, dtype=pl.Boolean))
         .select(
             pl.when("_undefined")
             .then(pl.lit(float("nan")))
-            .otherwise("std")
-            .alias("std")
+            .otherwise(pl.col(STD_COLUMNS))
+            .name.keep()
         )
-        .to_series()
+        .get_columns()
     )
 
 

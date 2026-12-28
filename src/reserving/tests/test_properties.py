@@ -10,7 +10,14 @@ from polars.testing import assert_frame_equal
 
 from reserving import ChainLadder, Tail, triangle_summary
 
-from ._helpers import mack_1993, reference_chain_ladder, stack, to_array
+from ._helpers import (
+    STD,
+    assert_std_is_the_sum_of_its_parts,
+    mack_1993,
+    reference_chain_ladder,
+    stack,
+    to_array,
+)
 
 SETTINGS = settings(max_examples=50, deadline=None)
 
@@ -50,9 +57,14 @@ def test_recursion_equals_closed_formula(df):
     assert_allclose(cl.factors_["f"], expected["f"], rtol=1e-10)
     result = cl.predict_ultimate(return_std=True)
     assert_allclose(result["ultimate"], expected["full"][:, -1], rtol=1e-10)
-    assert_allclose(result["std"], expected["se"], rtol=1e-6, atol=1e-9 * scale)
+    tolerance = {"rtol": 1e-6, "atol": 1e-9 * scale}
+    assert_allclose(result["std"], expected["se"], **tolerance)
+    assert_allclose(result["std_process"], expected["process_se"], **tolerance)
+    assert_allclose(result["std_parameter"], expected["parameter_se"], **tolerance)
     total = cl.predict_ultimate(total=True, return_std=True)
-    assert_allclose(total["std"], expected["total_se"], rtol=1e-6, atol=1e-9 * scale)
+    assert_allclose(total["std"], expected["total_se"], **tolerance)
+    assert_allclose(total["std_process"], expected["total_process_se"], **tolerance)
+    assert_allclose(total["std_parameter"], expected["total_parameter_se"], **tolerance)
 
 
 @SETTINGS
@@ -71,7 +83,8 @@ def test_predictions_are_consistent(df, alpha, tail):
     # All claims in the data increase, so the factors are above 1.
     assert (cl.factors_["f"] >= 1).all()
     assert (development["incremental"] >= 0).all()
-    assert (development["std"] >= 0).all()
+    for column in STD:
+        assert (development[column] >= 0).all()
     assert (ultimate["reserve"] >= 0).all()
     # The pieces add up.
     by_origin = development.group_by("origin").agg(pl.col("incremental").sum())
@@ -81,8 +94,16 @@ def test_predictions_are_consistent(df, alpha, tail):
     # The total is less uncertain than perfectly dependent origin periods, and
     # more than independent ones.
     slack = 1 + 1e-9
-    assert total["std"].item() <= ultimate["std"].sum() * slack
-    assert total["std"].item() * slack >= np.sqrt((ultimate["std"] ** 2).sum())
+    for column in ("std", "std_parameter"):
+        assert total[column].item() <= ultimate[column].sum() * slack
+        assert total[column].item() * slack >= np.sqrt((ultimate[column] ** 2).sum())
+    # The standard error is the sum of its parts, and the process errors of the
+    # origin periods are independent.
+    for result in (development, ultimate, total):
+        assert_std_is_the_sum_of_its_parts(result)
+    assert_allclose(
+        total["std_process"].item(), np.sqrt((ultimate["std_process"] ** 2).sum())
+    )
 
 
 @SETTINGS
@@ -94,7 +115,7 @@ def test_predictions_are_consistent(df, alpha, tail):
 )
 def test_invariances(df, alpha, scale, seed):
     reference = fit(df, alpha=alpha).predict_ultimate(return_std=True)
-    amounts = ["latest", "ultimate", "reserve", "std"]
+    amounts = ["latest", "ultimate", "reserve", *STD]
     tolerance = 1e-9 * df["claims"].max()
 
     # The order of the rows does not matter.
@@ -251,6 +272,13 @@ def test_any_valid_triangle_against_the_reference(df, alpha):
             [expected[lob]["variance"][origin] for lob, origin, _ in cells.rows()],
             dtype=pl.Float64,
         ),
+        process_variance=pl.Series(
+            [
+                expected[lob]["process_variance"][origin]
+                for lob, origin, _ in cells.rows()
+            ],
+            dtype=pl.Float64,
+        ),
     ).sort("lob", "origin")
     complete = cells["ultimate"].is_not_null().all()
     n_missing = dict(summary.select("lob", "n_missing_factors").rows())
@@ -279,9 +307,20 @@ def test_any_valid_triangle_against_the_reference(df, alpha):
     if with_variance.height == cells.height:
         result = cl.predict_ultimate(return_std=True)
         assert_allclose(result["std"], cells["variance"].sqrt(), **tolerance)
+        assert_allclose(
+            result["std_process"], cells["process_variance"].sqrt(), **tolerance
+        )
+        assert_std_is_the_sum_of_its_parts(result)
         totals = cl.predict_ultimate(total=True, return_std=True)
         total_variance = [expected[lob]["total_variance"] for lob in totals["lob"]]
         assert_allclose(totals["std"], np.sqrt(total_variance), **tolerance)
+        total_process_variance = [
+            expected[lob]["total_process_variance"] for lob in totals["lob"]
+        ]
+        assert_allclose(
+            totals["std_process"], np.sqrt(total_process_variance), **tolerance
+        )
+        assert_std_is_the_sum_of_its_parts(totals)
     else:
         with pytest.raises(ValueError, match="needs"):
             cl.predict_ultimate(return_std=True)

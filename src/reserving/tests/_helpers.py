@@ -4,6 +4,16 @@ from collections.abc import Sequence
 
 import numpy as np
 import polars as pl
+from numpy.testing import assert_allclose
+
+# The standard error of prediction and its two parts.
+STD = ["std", "std_process", "std_parameter"]
+
+
+def assert_std_is_the_sum_of_its_parts(df: pl.DataFrame) -> None:
+    """Check std^2 = std_process^2 + std_parameter^2 in every row of a result."""
+    parts = df["std_process"] ** 2 + df["std_parameter"] ** 2
+    assert_allclose(df["std"] ** 2, parts, rtol=1e-12)
 
 
 def random_triangle(
@@ -76,7 +86,11 @@ def mack_1993(triangle: np.ndarray) -> dict:
         f, sigma: arrays of shape (n - 1,);
         full: completed triangle;
         se: standard error of the ultimate per origin, Theorem 3;
-        total_se: standard error of the sum of the ultimates, the Corollary.
+        total_se: standard error of the sum of the ultimates, the Corollary;
+        process_se, parameter_se, total_process_se, total_parameter_se: the
+        parts of se and total_se that are due to process and parameter error.
+        In the formulas, the terms with 1 / C_ik are the process error and
+        those with 1 / sum_j C_jk the parameter error.
     """
     n = triangle.shape[0]
     f = np.empty(n - 1)
@@ -103,20 +117,35 @@ def mack_1993(triangle: np.ndarray) -> dict:
 
     ultimate = full[:, -1]
     mse = np.zeros(n)
+    process_mse = np.zeros(n)
+    parameter_mse = np.zeros(n)
     total_mse = 0.0
+    total_parameter_mse = 0.0
     for i in range(1, n):
         lags = range(n - 1 - i, n - 1)
         mse[i] = ultimate[i] ** 2 * sum(
             sigma2[k] / f[k] ** 2 * (1 / full[i, k] + 1 / volume[k]) for k in lags
         )
+        process_mse[i] = ultimate[i] ** 2 * sum(
+            sigma2[k] / f[k] ** 2 / full[i, k] for k in lags
+        )
+        parameter_mse[i] = ultimate[i] ** 2 * sum(
+            sigma2[k] / f[k] ** 2 / volume[k] for k in lags
+        )
         covariance = sum(2 * sigma2[k] / f[k] ** 2 / volume[k] for k in lags)
-        total_mse += mse[i] + ultimate[i] * ultimate[i + 1 :].sum() * covariance
+        shared = ultimate[i] * ultimate[i + 1 :].sum() * covariance
+        total_mse += mse[i] + shared
+        total_parameter_mse += parameter_mse[i] + shared
     return {
         "f": f,
         "sigma": np.sqrt(sigma2),
         "full": full,
         "se": np.sqrt(mse),
         "total_se": np.sqrt(total_mse),
+        "process_se": np.sqrt(process_mse),
+        "parameter_se": np.sqrt(parameter_mse),
+        "total_process_se": np.sqrt(process_mse.sum()),
+        "total_parameter_se": np.sqrt(total_parameter_mse),
     }
 
 
@@ -173,7 +202,11 @@ def reference_chain_ladder(
         ultimate: mapping origin -> ultimate, None if a factor is missing;
         variance: mapping origin -> variance of the ultimate, None if a factor
             or a sigma is missing;
-        total_variance: variance of the sum of all ultimates, or None.
+        process_variance: mapping origin -> the part of variance that is due
+            to process error, None as for variance. The rest is the parameter
+            error;
+        total_variance: variance of the sum of all ultimates, or None;
+        total_process_variance: its part that is due to process error, or None.
     """
     observed: dict[int, dict[int, tuple[float, float]]] = {}
     for origin, lag, value, weight in cells:
@@ -228,6 +261,7 @@ def reference_chain_ladder(
     # process errors are independent, the estimation error of a factor is
     # shared by all origin periods that it develops.
     covariance = {(a, b): 0.0 for a in origins for b in origins}
+    process_variance = dict.fromkeys(origins, 0.0)
     for lag in range(first + 1, last + 1):
         active = [origin for origin in origins if latest[origin] < lag]
         if not active:
@@ -244,6 +278,8 @@ def reference_chain_ladder(
         else:
             se2 = sigma2 / factor["volume"]
             for a in active:
+                process_variance[a] *= f**2
+                process_variance[a] += sigma2 * mean[a] ** (2 - alpha)
                 for b in active:
                     process = sigma2 * mean[a] ** (2 - alpha) if a == b else 0.0
                     covariance[a, b] = (
@@ -258,5 +294,11 @@ def reference_chain_ladder(
         "factors": factors,
         "ultimate": {o: mean[o] if has_mean[o] else None for o in origins},
         "variance": {o: covariance[o, o] if has_variance[o] else None for o in origins},
+        "process_variance": {
+            o: process_variance[o] if has_variance[o] else None for o in origins
+        },
         "total_variance": sum(covariance.values()) if total_known else None,
+        "total_process_variance": (
+            sum(process_variance.values()) if total_known else None
+        ),
     }

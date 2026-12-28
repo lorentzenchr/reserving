@@ -8,7 +8,7 @@ documentation is built, so the output shown is the real output.
 ```python exec="1" session="tutorial"
 import polars as pl
 
-pl.Config.set_tbl_width_chars(110)
+pl.Config.set_tbl_width_chars(115)
 pl.Config.set_tbl_cols(-1)
 pl.Config.set_tbl_rows(12)
 pl.Config.set_float_precision(4)
@@ -70,9 +70,10 @@ print(cl.predict_ultimate(return_std=True))
 ```
 
 `std` is the standard error of prediction of Mack (1993). It is the same for the
-ultimate and for the reserve. For the total over all origin periods, the standard
-errors do not simply add up, because all origin periods share the same estimated
-factors:
+ultimate and for the reserve. `std_process` and `std_parameter` are its two
+parts: the random variation of the future claims, and the estimation error of
+the factors. For the total over all origin periods, the standard errors do not
+simply add up, because all origin periods share the same estimated factors:
 
 ```python exec="1" source="above" result="text" session="tutorial"
 print(cl.predict_ultimate(total=True, return_std=True))
@@ -90,6 +91,8 @@ Mack (1993).
     - `std` measures the uncertainty over the whole remaining development. It
       is the square root of the mean squared error of prediction of the
       ultimate, not the uncertainty of the result of the next year.
+    - `std_process` and `std_parameter` split it by source, with
+      `std**2 == std_process**2 + std_parameter**2`.
 
     [Chain ladder and the standard errors of Mack](explanation/chain_ladder.md)
     has the model behind them.

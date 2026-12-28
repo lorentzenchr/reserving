@@ -178,7 +178,20 @@ def test_mack_1999_table_2(mack_1999):
 # ----------------------------------------------------------------------------
 # R package ChainLadder at full precision
 # ----------------------------------------------------------------------------
-def assert_matches_r(cl, *, f, sigma, f_se, ultimate, mack_se, total_mack_se):
+def assert_matches_r(
+    cl,
+    *,
+    f,
+    sigma,
+    f_se,
+    ultimate,
+    mack_se,
+    total_mack_se,
+    total_process_risk,
+    total_parameter_risk,
+    process_risk=None,
+    parameter_risk=None,
+):
     factors = cl.factors_
     assert_allclose(factors["f"], f, rtol=RTOL)
     assert_allclose(factors["sigma"], sigma, rtol=RTOL)
@@ -186,9 +199,15 @@ def assert_matches_r(cl, *, f, sigma, f_se, ultimate, mack_se, total_mack_se):
     result = cl.predict_ultimate(return_std=True)
     assert_allclose(result["ultimate"], ultimate, rtol=RTOL)
     assert_allclose(result["std"], mack_se, rtol=RTOL, atol=1e-6)
+    if process_risk is not None:
+        assert_allclose(result["std_process"], process_risk, rtol=RTOL, atol=1e-6)
+    if parameter_risk is not None:
+        assert_allclose(result["std_parameter"], parameter_risk, rtol=RTOL, atol=1e-6)
     total = cl.predict_ultimate(total=True, return_std=True)
     assert_allclose(total["ultimate"], np.sum(ultimate), rtol=RTOL)
     assert_allclose(total["std"], total_mack_se, rtol=RTOL)
+    assert_allclose(total["std_process"], total_process_risk, rtol=RTOL)
+    assert_allclose(total["std_parameter"], total_parameter_risk, rtol=RTOL)
 
 
 def test_r_taylor_ashe(taylor_ashe):
@@ -197,6 +216,8 @@ def test_r_taylor_ashe(taylor_ashe):
     # m <- MackChainLadder(GenIns, est.sigma = "Mack")
     # m$f[1:9]; m$sigma; m$f.se
     # m$FullTriangle[, 10]; m$Mack.S.E[, 10]; m$Total.Mack.S.E
+    # m$Mack.ProcessRisk[, 10]; m$Mack.ParameterRisk[, 10]
+    # m$Total.ProcessRisk[10]; m$Total.ParameterRisk[10]
     cl = ChainLadder().fit(*taylor_ashe)
     assert_matches_r(
         cl,
@@ -258,6 +279,32 @@ def test_r_taylor_ashe(taylor_ashe):
             1363154.91173230717,
         ],
         total_mack_se=2447094.860834667,
+        process_risk=[
+            0.00000000000,
+            48831.58530520271,
+            90524.38544231132,
+            102622.01594871144,
+            227879.86436016852,
+            366582.07866889011,
+            500202.46132112900,
+            785740.55313301506,
+            895570.40153470065,
+            1284881.66599478037,
+        ],
+        parameter_risk=[
+            0.00000000000,
+            57628.28002653103,
+            81338.03259765272,
+            85463.54768826440,
+            128078.48834656461,
+            185867.03925975456,
+            248022.60319327802,
+            385759.03913084691,
+            375892.78062205343,
+            455269.60997895687,
+        ],
+        total_process_risk=1878291.7979074917,
+        total_parameter_risk=1568532.1736696637,
     )
 
 
@@ -267,6 +314,8 @@ def test_r_taylor_ashe_development(taylor_ashe):
     # options(digits = 16)
     # m <- MackChainLadder(GenIns, est.sigma = "Mack")
     # m$FullTriangle[10, ]; m$Mack.S.E[10, ]; m$Mack.S.E[5, ]
+    # m$Mack.ProcessRisk[10, ]; m$Mack.ParameterRisk[10, ]
+    # m$Mack.ProcessRisk[5, 7:10]; m$Mack.ParameterRisk[5, 7:10]
     cl = ChainLadder().fit(*taylor_ashe)
     development = cl.predict_development(return_std=True)
     origin_10 = development.filter(pl.col("origin") == 10)
@@ -302,11 +351,58 @@ def test_r_taylor_ashe_development(taylor_ashe):
         ],
         rtol=RTOL,
     )
+    origin_5 = development.filter(pl.col("origin") == 5)
     assert_allclose(
-        development.filter(pl.col("origin") == 5)["std"],
+        origin_5["std"],
         [0, 0, 0, 0, 0, 0]
         + [198502.3111525617, 215087.7343366968, 247694.1842649126]
         + [261406.4493426853],
+        rtol=RTOL,
+    )
+    assert_allclose(
+        origin_10["std_process"],
+        [
+            0.0000000000,
+            234816.2613148251,
+            462236.8494643570,
+            736127.5218055021,
+            890564.8461170376,
+            1007785.2946784128,
+            1109441.3867243291,
+            1170033.5857260297,
+            1261669.9360483328,
+            1284881.6659947804,
+        ],
+        rtol=RTOL,
+    )
+    assert_allclose(
+        origin_10["std_parameter"],
+        [
+            0.00000000000,
+            75503.24442545992,
+            150709.93002080740,
+            246013.04351833122,
+            301814.18681940687,
+            347618.15700320527,
+            388126.15473290486,
+            409829.10047562269,
+            444332.51673470635,
+            455269.60997895687,
+        ],
+        rtol=RTOL,
+    )
+    assert_allclose(
+        origin_5["std_process"],
+        [0, 0, 0, 0, 0, 0]
+        + [178061.89726966055, 192596.65119485682, 219266.57650097148]
+        + [227879.86436016852],
+        rtol=RTOL,
+    )
+    assert_allclose(
+        origin_5["std_parameter"],
+        [0, 0, 0, 0, 0, 0]
+        + [87733.279168382054, 95756.270868388063, 115215.35205086214]
+        + [128078.48834656461],
         rtol=RTOL,
     )
 
@@ -317,6 +413,7 @@ def test_r_taylor_ashe_alpha_0(taylor_ashe):
     # m <- MackChainLadder(GenIns, est.sigma = "Mack", alpha = 0)
     # m$f[1:9]; m$sigma; m$f.se
     # m$FullTriangle[, 10]; m$Mack.S.E[, 10]; m$Total.Mack.S.E
+    # m$Total.ProcessRisk[10]; m$Total.ParameterRisk[10]
     cl = ChainLadder(alpha=0).fit(*taylor_ashe)
     assert_matches_r(
         cl,
@@ -378,6 +475,8 @@ def test_r_taylor_ashe_alpha_0(taylor_ashe):
             1363261.53932032594,
         ],
         total_mack_se=2547153.726793874,
+        total_process_risk=1980739.4681018074,
+        total_parameter_risk=1601456.6080364739,
     )
 
 
@@ -387,6 +486,7 @@ def test_r_taylor_ashe_alpha_2(taylor_ashe):
     # m <- MackChainLadder(GenIns, est.sigma = "Mack", alpha = 2)
     # m$f[1:9]; m$sigma; m$f.se
     # m$FullTriangle[, 10]; m$Mack.S.E[, 10]; m$Total.Mack.S.E
+    # m$Total.ProcessRisk[10]; m$Total.ParameterRisk[10]
     cl = ChainLadder(alpha=2).fit(*taylor_ashe)
     assert_matches_r(
         cl,
@@ -448,6 +548,8 @@ def test_r_taylor_ashe_alpha_2(taylor_ashe):
             1378460.14283620357,
         ],
         total_mack_se=2370623.330547408,
+        total_process_risk=1812021.6042358044,
+        total_parameter_risk=1528539.3946897106,
     )
 
 
@@ -461,6 +563,7 @@ def test_r_taylor_ashe_weights(taylor_ashe):
     # m <- MackChainLadder(GenIns, weights = w, est.sigma = "Mack")
     # m$f[1:9]; m$sigma; m$f.se
     # m$FullTriangle[, 10]; m$Mack.S.E[, 10]; m$Total.Mack.S.E
+    # m$Total.ProcessRisk[10]; m$Total.ParameterRisk[10]
     X, y = taylor_ashe
     # Here, the weight of a link sits on the cell that the link leads to.
     weights = {(1, 2): 0.0, (3, 3): 0.0, (2, 5): 0.0, (4, 2): 2.5, (5, 4): 0.5}
@@ -527,6 +630,8 @@ def test_r_taylor_ashe_weights(taylor_ashe):
             1592916.59425200662,
         ],
         total_mack_se=2646514.674275532,
+        total_process_risk=2053843.0433747836,
+        total_parameter_risk=1669062.2140401877,
     )
 
 
@@ -536,6 +641,7 @@ def test_r_mortgage(mortgage):
     # m <- MackChainLadder(Mortgage, est.sigma = "Mack")
     # m$f[1:8]; m$sigma; m$f.se
     # m$FullTriangle[, 9]; m$Mack.S.E[, 9]; m$Total.Mack.S.E
+    # m$Total.ProcessRisk[9]; m$Total.ParameterRisk[9]
     cl = ChainLadder().fit(*mortgage)
     assert_matches_r(
         cl,
@@ -592,6 +698,8 @@ def test_r_mortgage(mortgage):
             2182258.42584926356,
         ],
         total_mack_se=3728870.241257795,
+        total_process_risk=3168803.6425270494,
+        total_parameter_risk=1965491.4782937295,
     )
 
 
@@ -603,6 +711,8 @@ def test_r_mortgage_tail(mortgage):
     # )
     # m$f; m$sigma; m$f.se
     # m$FullTriangle[, 10]; m$Mack.S.E[, 10]; m$Total.Mack.S.E
+    # m$Mack.ProcessRisk[, 10]; m$Mack.ParameterRisk[, 10]
+    # m$Total.ProcessRisk[10]; m$Total.ParameterRisk[10]
     cl = ChainLadder(tail=Tail(1.05, se=0.02, sigma=71)).fit(*mortgage)
     assert_matches_r(
         cl,
@@ -662,6 +772,32 @@ def test_r_mortgage_tail(mortgage):
             2293436.8086392060,
         ],
         total_mack_se=4053667.668029428,
+        # The oldest origin period has the process and the parameter error of
+        # the tail: 71 * sqrt(1950105) and 0.02 * 1950105.
+        process_risk=[
+            99148.77359302031,
+            150040.28121649809,
+            194300.70002980571,
+            313194.53885363921,
+            550760.14094640664,
+            924240.77289261005,
+            1263115.79081199109,
+            1823421.07920237584,
+            2249282.93612153921,
+        ],
+        parameter_risk=[
+            39002.10000000000,
+            99395.58419042564,
+            156847.39984535411,
+            276611.05647924164,
+            381801.47946007032,
+            646627.43100739061,
+            549576.53952848900,
+            540140.44695235684,
+            447860.09924266895,
+        ],
+        total_process_risk=3362341.9733023094,
+        total_parameter_risk=2264261.0311968611,
     )
 
 
@@ -687,5 +823,11 @@ def test_recursion_equals_closed_formula(load):
     assert_allclose(completed, expected["full"], rtol=RTOL)
     result = cl.predict_ultimate(return_std=True)
     assert_allclose(result["std"], expected["se"], rtol=RTOL, atol=1e-9)
+    assert_allclose(result["std_process"], expected["process_se"], rtol=RTOL, atol=1e-9)
+    assert_allclose(
+        result["std_parameter"], expected["parameter_se"], rtol=RTOL, atol=1e-9
+    )
     total = cl.predict_ultimate(total=True, return_std=True)
     assert_allclose(total["std"], expected["total_se"], rtol=RTOL)
+    assert_allclose(total["std_process"], expected["total_process_se"], rtol=RTOL)
+    assert_allclose(total["std_parameter"], expected["total_parameter_se"], rtol=RTOL)
