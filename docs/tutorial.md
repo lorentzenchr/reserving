@@ -43,8 +43,8 @@ print(wide.select("origin", "1", "2", "3", "9", "10"))
 
 ## Fit the chain ladder
 
-`ChainLadder` is a scikit-learn estimator. `X` holds the key columns of the cells
-and `y` their cumulative claims.
+`ChainLadder` is a scikit-learn compatible estimator. `X` holds the key columns of the
+cells and `y` their cumulative claims.
 
 ```python exec="1" source="above" result="text" session="tutorial"
 X, y = df.select("origin", "dev"), df["claims"]

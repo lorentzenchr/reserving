@@ -73,9 +73,11 @@ The package is young. Version 0.1 contains chain ladder and what belongs to it.
 
 ## Documentation
 
-The documentation is at <https://lorentzenchr.github.io/reserving/>, for the
-latest release and for the
-[development version](https://lorentzenchr.github.io/reserving/dev/):
+The documentation is at <https://lorentzenchr.github.io/reserving/>. This
+address shows the
+[latest release](https://lorentzenchr.github.io/reserving/stable/). The
+[development version](https://lorentzenchr.github.io/reserving/dev/) follows
+the branch `main`. Both contain:
 
 - Tutorial: a first reserve, step by step.
 - How-to guides for single tasks, e.g. many triangles at once or model
