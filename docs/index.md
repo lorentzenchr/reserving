@@ -39,12 +39,13 @@ print(cl.predict_ultimate(total=True, return_std=True))
 ```
 
 This is the reserve of 18.7 million with a standard error of 2.4 million from
-Mack (1993). The [user guide](user_guide.md) continues from here.
+Mack (1993). The [tutorial](tutorial.md) continues from here.
 
 ## Where to go next
 
-- [User guide](user_guide.md): worked examples, from a single triangle to model
-  selection.
-- [API reference](api.md): all classes and functions.
-- [API design](api_design.md): why the package looks the way it does, and what is
-  planned.
+| | |
+|---|---|
+| **Learn** | The [tutorial](tutorial.md) takes one triangle from the data to the reserve with its standard error. |
+| **Solve a task** | How-to guides: [prepare and check a triangle](how_to/triangles.md), [control the development factors](how_to/factors.md), [smooth the factors and add a tail](how_to/smoothing_and_tail.md), [fit many triangles at once](how_to/groups.md), [combine claim numbers and average claim sizes](how_to/frequency_severity.md), [select a model by backtesting](how_to/model_selection.md), [save a fitted model](how_to/saving.md). |
+| **Understand** | [Chain ladder and the standard errors of Mack](explanation/chain_ladder.md), [what smoothing can and cannot do](explanation/smoothing.md), and the [design of the API](explanation/api_design.md) with what is planned. |
+| **Look up** | The [API reference](api.md) and the [release notes](release_notes/index.md). |

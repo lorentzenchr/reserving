@@ -192,11 +192,11 @@ class WhittakerHenderson(BaseSmoother):
         the estimated factors. A number is relative to a mean weight of 1, see
         the Notes.
 
-        - The default is a cautious value: it smooths little and was not
-          worse than no smoothing in simulations with yearly and with
-          quarterly lags. The suitable strength depends on the unit of the
-          lags. Quarterly lags tolerate values up to about 1, yearly lags do
-          not.
+        - The default is a cautious value: it smooths little. In simulations
+          with yearly and with quarterly lags, the total ultimate was not
+          worse than without smoothing. The suitable strength depends on the
+          unit of the lags. Quarterly lags tolerate values up to about 1,
+          yearly lags do not.
         - ``"reml"`` chooses the value per triangle by restricted maximum
           likelihood. This needs a long sequence of factors, about 20 or more
           that are smoothed. With few factors, it mostly chooses no smoothing

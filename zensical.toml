@@ -4,16 +4,39 @@
 [project]
 site_name = "reserving"
 site_description = "Reserving methods for non-life insurance"
+site_url = "https://lorentzenchr.github.io/reserving/"
 repo_url = "https://github.com/lorentzenchr/reserving"
 repo_name = "lorentzenchr/reserving"
 edit_uri = ""
 # Rebuild on changes of the docstrings while serving.
 watch = ["src/reserving"]
+# The structure follows the four kinds of documentation of https://diataxis.fr:
+# a tutorial to learn, how-to guides for a task, explanation to understand, and
+# reference to look up.
 nav = [
   { "Home" = "index.md" },
-  { "User guide" = "user_guide.md" },
-  { "API reference" = "api.md" },
-  { "API design" = "api_design.md" },
+  { "Tutorial" = "tutorial.md" },
+  { "How-to guides" = [
+    { "Prepare and check a triangle" = "how_to/triangles.md" },
+    { "Control the development factors" = "how_to/factors.md" },
+    { "Smooth the factors and add a tail" = "how_to/smoothing_and_tail.md" },
+    { "Fit many triangles at once" = "how_to/groups.md" },
+    { "Combine claim numbers and average claim sizes" = "how_to/frequency_severity.md" },
+    { "Select a model by backtesting" = "how_to/model_selection.md" },
+    { "Save a fitted model" = "how_to/saving.md" },
+  ] },
+  { "Explanation" = [
+    { "Chain ladder and the standard errors of Mack" = "explanation/chain_ladder.md" },
+    { "What smoothing can and cannot do" = "explanation/smoothing.md" },
+    { "Design of the API" = "explanation/api_design.md" },
+  ] },
+  { "Reference" = [
+    { "API reference" = "api.md" },
+    { "Release notes" = [
+      { "Overview" = "release_notes/index.md" },
+      { "Version 0.1" = "release_notes/0.1.md" },
+    ] },
+  ] },
 ]
 extra_javascript = [
   "javascripts/mathjax.js",
@@ -23,6 +46,7 @@ extra_javascript = [
 [project.theme]
 features = [
   "content.code.copy",
+  "navigation.sections",
   "navigation.top",
   "toc.follow",
 ]
@@ -39,7 +63,7 @@ scheme = "slate"
 toggle.icon = "lucide/sun"
 toggle.name = "Switch to light mode"
 
-# Runs the code blocks of the user guide and inserts their output.
+# Runs the code blocks of the pages and inserts their output.
 [project.plugins.markdown-exec]
 
 # Renders the API reference from the docstrings.

@@ -261,15 +261,15 @@ i.e. a triangle class. A plain frame cannot.
 import reserving as rs
 
 cl = rs.ChainLadder(
-    origin="origin",        # column names in X
+    origin="origin",  # column names in X
     dev="dev",
-    group_by=None,          # columns identifying independent triangles
-    origin_length=1,        # development periods per origin period
-    alpha=1.0,              # variance exponent, see section 3
-    last_n=None,            # use only the latest n diagonals for the factors
-    smoother=None,          # e.g. rs.WhittakerHenderson()
-    factors=None,           # manual overrides
-    tail=None,              # e.g. rs.Tail(1.02, se=0.01, sigma=50.0)
+    group_by=None,  # columns identifying independent triangles
+    origin_length=1,  # development periods per origin period
+    alpha=1.0,  # variance exponent, see section 3
+    last_n=None,  # use only the latest n diagonals for the factors
+    smoother=None,  # e.g. rs.WhittakerHenderson()
+    factors=None,  # manual overrides
+    tail=None,  # e.g. rs.Tail(1.02, se=0.01, sigma=50.0)
 )
 cl.fit(X, y, sample_weight=None)
 ```

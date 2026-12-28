@@ -76,7 +76,8 @@ In VS Code, select `.pixi/envs/default/bin/python` as the Python interpreter, or
 | `_model_selection.py` | `DiagonalSplit` and `make_scorer` |
 
 All modules are private. The public API is what `reserving/__init__.py` exports.
-The reasons behind the design are in [docs/api_design.md](docs/api_design.md).
+The reasons behind the design are in
+[docs/explanation/api_design.md](docs/explanation/api_design.md).
 
 ## Tests
 
@@ -109,17 +110,27 @@ The API reference is rendered by mkdocstrings.
 
 - Docstrings follow the numpydoc sections and are written in Markdown, with
   formulas as `$...$` and `$$...$$`. Their examples are doctests.
-- The code blocks of `docs/index.md` and `docs/user_guide.md` are run when the
-  documentation is built, and their output is inserted. A block starts with
+- The pages are grouped by what a reader wants, after
+  [Diátaxis](https://diataxis.fr): `tutorial.md` to learn the package along one
+  example, `how_to/` with one page per task, `explanation/` for the model, the
+  evidence behind defaults and the design, and the reference, i.e. `api.md`
+  and `release_notes/`. A new page has to be added to `nav` in `zensical.toml`.
+- The code blocks of the pages are run when the documentation is built, and
+  their output is inserted. A block starts with
 
   ````
-  ```python exec="1" source="above" result="text" session="guide"
+  ```python exec="1" source="above" result="text" session="tutorial"
   ````
 
-  and has to `print` what it wants to show. A block that raises does not fail
-  the build, its traceback ends up in the page. `test_docs.py` therefore runs
-  the same blocks as part of the test suite.
+  and has to `print` what it wants to show. All blocks of a page share one
+  session, named after the page, and no page relies on another one. A block
+  that raises does not fail the build, its traceback ends up in the page.
+  `test_docs.py` therefore runs the blocks of every page as part of the test
+  suite.
 - New public classes and functions have to be added to `docs/api.md`.
+- Changes that users notice are listed in the release notes,
+  `docs/release_notes/`, on the page of the minor version, under "Added",
+  "Changed", "Deprecated", "Removed" or "Fixed".
 
 ## Dependencies
 
@@ -250,9 +261,10 @@ The example releases version 0.1.0.
    __version__ = "0.1.0"
    ```
 
-   In [CHANGELOG.md](CHANGELOG.md), rename the section "Unreleased" to the
-   version with the date, e.g. `## 0.1.0 (2027-01-15)`, and check that it is
-   complete.
+   In the release notes, [docs/release_notes/0.1.md](docs/release_notes/0.1.md),
+   replace "Not released yet" under `## 0.1.0` by the date, e.g. "Released on
+   2027-01-15", and check that the section is complete. Do the same in the list
+   of [docs/release_notes/index.md](docs/release_notes/index.md).
 
 3. Check, test and build locally.
 
@@ -303,8 +315,12 @@ The example releases version 0.1.0.
    ```
 
 9. Start the next development cycle. Set the next development version in
-   `src/reserving/__about__.py`, add a new empty section "Unreleased" to
-   `CHANGELOG.md`, then commit and push.
+   `src/reserving/__about__.py` and prepare the release notes, then commit and
+   push. A new minor version gets its own page, e.g.
+   `docs/release_notes/0.2.md` with the section `## 0.2.0` and "Not released
+   yet", an entry in `docs/release_notes/index.md` and in `nav` of
+   `zensical.toml`. A patch version gets a new section at the top of the page
+   of its minor version, e.g. `## 0.1.1` in `0.1.md`.
 
    ```python
    __version__ = "0.2.dev0"
