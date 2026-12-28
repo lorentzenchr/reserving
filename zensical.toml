@@ -34,6 +34,7 @@ nav = [
     { "API reference" = "api.md" },
     { "Release notes" = [
       { "Overview" = "release_notes/index.md" },
+      { "Version 0.2" = "release_notes/0.2.md" },
       { "Version 0.1" = "release_notes/0.1.md" },
     ] },
   ] },

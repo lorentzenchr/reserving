@@ -241,7 +241,7 @@ nowhere else. Between releases, `main` carries a development version such as
 
 ### One-time setup
 
-Needed once, before the first release. Steps 1, 2 and 4 are done; they are kept
+Needed once, before the first release. All four steps are done; they are kept
 here as a record of the settings.
 
 1. The project [reserving](https://pypi.org/project/reserving/) exists on PyPI.
