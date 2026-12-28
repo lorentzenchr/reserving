@@ -213,6 +213,10 @@ The example releases version 0.1.0.
    __version__ = "0.1.0"
    ```
 
+   In [CHANGELOG.md](CHANGELOG.md), rename the section "Unreleased" to the
+   version with the date, e.g. `## 0.1.0 (2027-01-15)`, and check that it is
+   complete.
+
 3. Check, test and build locally.
 
    ```
@@ -262,7 +266,8 @@ The example releases version 0.1.0.
    ```
 
 9. Start the next development cycle. Set the next development version in
-   `src/reserving/__about__.py`, then commit and push.
+   `src/reserving/__about__.py`, add a new empty section "Unreleased" to
+   `CHANGELOG.md`, then commit and push.
 
    ```python
    __version__ = "0.2.dev0"
