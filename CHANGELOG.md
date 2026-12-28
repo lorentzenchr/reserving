@@ -25,6 +25,8 @@ This will become version 0.1.0, the first release.
   - `predict`, `predict_development`, `predict_ultimate` and `predict_cashflow`.
   - Factors by judgement or from another model with `factors`.
 - Smoothing of development factors: `WhittakerHenderson` and `ExponentialDecay`.
+  By default, `WhittakerHenderson` smooths little (`lamb=0.03`) and leaves the
+  factors of the first two origin periods as estimated (`start_dev="auto"`).
 - Tail factors: `Tail`, as a number or estimated by a curve, with its
   uncertainty.
 - Model selection with scikit-learn: the splitter `DiagonalSplit` and

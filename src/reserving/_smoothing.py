@@ -22,6 +22,11 @@ class Smoother(Protocol):
         ...
 
 
+# With start_dev="auto", smoothing starts this many origin periods after the
+# first development lag, see `BaseSmoother._first_lag_to_smooth`.
+AUTO_START_PERIODS = 2
+
+
 class BaseSmoother(BaseEstimator, ABC):
     """Base class of all smoothers of development factors.
 
@@ -32,11 +37,21 @@ class BaseSmoother(BaseEstimator, ABC):
     parameter `start_dev`.
     """
 
-    start_dev: int | None
+    start_dev: int | Literal["auto"] | None
     # Names of what `_smooth` estimates, e.g. a penalty or curve parameters.
     _details: tuple[str, ...] = ()
+    # Whether the subclass accepts start_dev="auto".
+    _auto_start = False
 
-    def smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
+    def smooth(
+        self,
+        dev: np.ndarray,
+        f: np.ndarray,
+        volume: np.ndarray,
+        *,
+        first_dev: int | None = None,
+        origin_length: int = 1,
+    ) -> np.ndarray:
         """Smooth the development factors of one triangle.
 
         Parameters
@@ -48,6 +63,13 @@ class BaseSmoother(BaseEstimator, ABC):
         volume : ndarray of shape (n_lags,)
             Volume of every lag, i.e. the sum of weight * exposure^alpha over
             its links.
+        first_dev : int or None, default=None
+            First development lag of the triangle. Only used by
+            ``start_dev="auto"``. None takes the lag before the first one of
+            `dev`. An estimator passes the first lag of its training data.
+        origin_length : int, default=1
+            Number of development periods per origin period. Only used by
+            ``start_dev="auto"``. An estimator passes its own parameter.
 
         Returns
         -------
@@ -55,16 +77,26 @@ class BaseSmoother(BaseEstimator, ABC):
             Smoothed factors. NaN where a factor is not smoothed, i.e. before
             `start_dev` and where `f` is NaN.
         """
-        return self.smooth_with_details(dev, f, volume)[0]
+        return self.smooth_with_details(
+            dev, f, volume, first_dev=first_dev, origin_length=origin_length
+        )[0]
 
     def smooth_with_details(
-        self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray
+        self,
+        dev: np.ndarray,
+        f: np.ndarray,
+        volume: np.ndarray,
+        *,
+        first_dev: int | None = None,
+        origin_length: int = 1,
     ) -> tuple[np.ndarray, dict[str, float]]:
         """Smooth the development factors of one triangle and say how.
 
         Parameters
         ----------
         dev, f, volume : ndarray of shape (n_lags,)
+            As for `smooth`.
+        first_dev, origin_length : int
             As for `smooth`.
 
         Returns
@@ -81,8 +113,9 @@ class BaseSmoother(BaseEstimator, ABC):
         volume = np.asarray(volume, dtype=np.float64)
         smoothed = np.full(f.shape, np.nan)
         selected = np.isfinite(f)
-        if self.start_dev is not None:
-            selected &= dev >= self.start_dev
+        start = self._first_lag_to_smooth(dev, first_dev, origin_length)
+        if start is not None:
+            selected &= dev >= start
         if not selected.any():
             return smoothed, dict.fromkeys(self._details, np.nan)
         # Smoothers need equidistant lags, so the whole range from the first to
@@ -106,10 +139,36 @@ class BaseSmoother(BaseEstimator, ABC):
         positions is ignored. The second return value has the keys `_details`.
         """
 
+    def _first_lag_to_smooth(
+        self, dev: np.ndarray, first_dev: int | None, origin_length: int
+    ) -> int | None:
+        """Resolve `start_dev`. None means that all lags are smoothed.
+
+        ``"auto"`` leaves the factors of the first `AUTO_START_PERIODS` origin
+        periods as estimated. With the first lag 1, these are the factors up to
+        lag 2 for yearly origin periods with yearly lags (smoothing starts at
+        lag 3), and up to lag 8 with quarterly lags (it starts at lag 9).
+        """
+        if not isinstance(self.start_dev, str):
+            return self.start_dev
+        if first_dev is None:
+            if dev.size == 0:
+                return None
+            first_dev = int(dev[0]) - 1
+        return int(first_dev) + AUTO_START_PERIODS * int(origin_length)
+
     def _check_params(self) -> None:
-        if self.start_dev is not None and not is_integer(self.start_dev):
-            msg = f"start_dev must be an integer or None, got {self.start_dev!r}."
-            raise TypeError(msg)
+        if self.start_dev is None or is_integer(self.start_dev):
+            return
+        allowed = (
+            "an integer, 'auto' or None" if self._auto_start else ("an integer or None")
+        )
+        msg = f"start_dev must be {allowed}, got {self.start_dev!r}."
+        if self._auto_start and isinstance(self.start_dev, str):
+            if self.start_dev == "auto":
+                return
+            raise ValueError(msg)
+        raise TypeError(msg)
 
 
 class WhittakerHenderson(BaseSmoother):
@@ -121,14 +180,28 @@ class WhittakerHenderson(BaseSmoother):
     patterns that are not monotone, e.g. factors that drop below 1 and rise
     again. This class wraps `scipy.signal.whittaker_henderson`.
 
+    Smoothing gives a regular pattern of factors. It mainly improves what
+    depends on single factors: the timing of the cash flow and the factors of
+    late lags with few links. Ultimates gain little, because the product of
+    many factors already averages their noise, see the Notes.
+
     Parameters
     ----------
-    lamb : float or "reml", default="reml"
+    lamb : float or "reml", default=0.03
         Penalty strength. A larger value gives smoother factors, zero returns
-        the estimated factors. The default ``"reml"`` chooses the value per
-        triangle by restricted maximum likelihood. The chosen value is in the
-        attribute `smoothing_` of the fitted estimator. A number is relative to
-        a mean weight of 1, see the Notes.
+        the estimated factors. A number is relative to a mean weight of 1, see
+        the Notes.
+
+        - The default is a cautious value: it smooths little and was not
+          worse than no smoothing in simulations with yearly and with
+          quarterly lags. The suitable strength depends on the unit of the
+          lags. Quarterly lags tolerate values up to about 1, yearly lags do
+          not.
+        - ``"reml"`` chooses the value per triangle by restricted maximum
+          likelihood. This needs a long sequence of factors, about 20 or more
+          that are smoothed. With few factors, it mostly chooses no smoothing
+          or smooths real features of the pattern away. The chosen value is in
+          the attribute `smoothing_` of the fitted estimator.
     order : int, default=2
         Order of the difference penalty. With 2, curvature is penalised and the
         factors approach a straight line as `lamb` grows.
@@ -143,13 +216,37 @@ class WhittakerHenderson(BaseSmoother):
           cells, which therefore still equals the total of their observed
           values. It does not hold per origin period or per lag.
         - ``None``: every lag has the same weight.
-    start_dev : int or None, default=None
+    start_dev : int, "auto" or None, default="auto"
         First development lag to smooth. Factors of earlier lags are left as
-        estimated. None smooths all lags.
+        estimated.
+
+        - ``"auto"``: the first lag of the third origin period, i.e. the
+          first development lag plus ``2 * origin_length``. If the lags start
+          at 1, this is lag 3 for yearly origin periods with yearly lags, and
+          lag 9 for yearly origin periods with quarterly lags.
+          `origin_length` is the parameter of the estimator.
+        - An integer: this lag.
+        - None: all lags are smoothed.
 
     Notes
     -----
-    The smoothed factors $x_j$ minimise
+    **Where smoothing starts.** The first factors do not follow the pattern of
+    the later ones. While an origin period is still running, its claims grow
+    with the exposure, and the factors drop sharply after its end. A smoother
+    cannot follow such a kink and distorts the factors around it. In
+    simulations, smoothing all lags was clearly worse than no smoothing, and
+    starting after two origin periods was not. An earlier start is an option
+    for origin periods that are short compared to the development.
+
+    **What to expect.** In the same simulations, smoothing reduced the mean
+    squared error of the total ultimate by a few percent, more for noisy
+    triangles and hardly at all for stable ones. The gain was much larger for
+    the cash flow per development period and for the factors of late lags.
+    A pattern that repeats within the origin period, e.g. more development in
+    the last quarter of every year, is no noise. Smoothing removes it and is
+    not suitable then.
+
+    **Penalty.** The smoothed factors $x_j$ minimise
 
     $$
     \sum_j w_j (f_j - x_j)^2 + \lambda \sum_j (\Delta^p x_j)^2
@@ -187,11 +284,11 @@ class WhittakerHenderson(BaseSmoother):
 
     def __init__(
         self,
-        lamb: float | Literal["reml"] = "reml",
+        lamb: float | Literal["reml"] = 0.03,
         *,
         order: int = 2,
         weights: Literal["volume"] | None = "volume",
-        start_dev: int | None = None,
+        start_dev: int | Literal["auto"] | None = "auto",
     ) -> None:
         self.lamb = lamb
         self.order = order
@@ -218,6 +315,7 @@ class WhittakerHenderson(BaseSmoother):
             raise ValueError(msg)
 
     _details = ("lamb",)
+    _auto_start = True
 
     def _smooth(
         self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray
@@ -226,7 +324,9 @@ class WhittakerHenderson(BaseSmoother):
         if has_factor.sum() <= self.order:
             msg = (
                 f"Whittaker-Henderson smoothing of order {self.order} needs more "
-                f"than {self.order} development factors, got {has_factor.sum()}."
+                f"than {self.order} development factors, got {has_factor.sum()} "
+                f"from development lag {int(dev[0])} on. The parameter start_dev "
+                "decides where smoothing starts."
             )
             raise ValueError(msg)
         if isinstance(self.lamb, str) and not has_factor.all():

@@ -48,7 +48,7 @@ considered, and why they were rejected.
 | Overrides | A frame in the same format as `factors_` | decided | [§8] |
 | Uncertainty | Mack (1999) recursion; explicit inputs where no estimator exists | decided | [§9] |
 | Bootstrap | Meta-estimator with own resampling loop, after Mack | *open* | [§9] |
-| Smoothing | Parameter object; Whittaker-Henderson with optional weights | decided; defaults *open* | [§10] |
+| Smoothing | Parameter object; Whittaker-Henderson with volume weights, a small penalty and a start after two origin periods | decided | [§10] |
 | Hyperparameter search | `GridSearchCV` plus a diagonal splitter and a scorer factory | decided | [§11] |
 | Other one-step models | Separate estimator on a shared base, after chain ladder | *open* | [§12] |
 | Other exposure measures | Exposure is a column of `X`; shared internals take it from the start | proposed | [§13] |
@@ -467,10 +467,10 @@ separately. A smoother holds no fitted state. What it estimates, such as a
 penalty or the parameters of a curve, is returned to the estimator, which
 stores it in `smoothing_`.
 
-- `WhittakerHenderson(lamb="reml", order=2, weights="volume")` wraps
-  `scipy.signal.whittaker_henderson`.
-  - `lamb="reml"` chooses the penalty per triangle by restricted maximum
-    likelihood. A number fixes it. REML needs a factor at every lag of the
+- `WhittakerHenderson(lamb=0.03, order=2, weights="volume", start_dev="auto")`
+  wraps `scipy.signal.whittaker_henderson`.
+  - `lamb` is a number or `"reml"`, which chooses the penalty per triangle by
+    restricted maximum likelihood. REML needs a factor at every lag of the
     smoothed range, a number can bridge a lag without factor.
   - `weights="volume"` uses the column `volume` of `factors_`. The smoothed
     factors then preserve the volume-weighted sum of the factors.
@@ -483,11 +483,32 @@ stores it in `smoothing_`.
     and assumes no functional form.
 - Parametric curves such as exponential decay or inverse power. They can also
   extrapolate beyond the last lag and therefore serve as tail estimators.
-- A range (`start_dev`) restricts smoothing to later lags.
+- `start_dev` restricts smoothing to later lags. `"auto"` starts after two
+  origin periods, i.e. at the first lag plus `2 * origin_length`: lag 3 for
+  yearly and lag 9 for quarterly lags of yearly origins. The estimator tells
+  the smoother the first lag and `origin_length`.
 
-*Open:* the defaults of `WhittakerHenderson`. Smoothing all lags moves the
-first factors, which are large and well estimated. The scale (the factor or
-$\log(f - 1)$), the weights and the default of `start_dev` are under study.
+*Decision:* the defaults of `WhittakerHenderson` follow two simulation studies
+with backtests on real triangles (yearly lags; quarterly lags with up to 30
+origin years, incurred triangles with factors below 1).
+
+- Smoothing is for cash-flow timing and late factors. Ultimates gain a few
+  percent of mean squared error at most, because a product of factors averages
+  their noise.
+- Smoothing all lags is harmful, most of all with quarterly lags: the factors
+  have a kink after the first origin period. Hence the start after two.
+- No rule for `lamb` is safe everywhere. REML and cross-validation over origin
+  periods work with 20 or more factors and fail on 10 × 10 triangles, where
+  they smooth real features away. `lamb=0.03` was the only tested value that
+  was not worse than raw factors in both lag units. REML stays an option.
+- The factor scale with volume weights stays. $\log(f - 1)$ is biased and
+  impossible below 1, weights of $1/\mathrm{se}^2$ are unstable, and monotone
+  or convex constraints fail for incurred triangles.
+- Not built: a penalty in the logarithm of the lag (best for quarterly lags,
+  fails on small yearly triangles) and cross-validation of `lamb`.
+
+*Open:* a default of `lamb` that depends on the unit of the lags, and whether
+`ExponentialDecay` gets the same default start.
 
 A **tail** is one additional development step from the last lag $J$ to ultimate.
 It appears in `factors_` as lag $J + 1$ with `source = "tail"`.
@@ -540,7 +561,7 @@ from sklearn.model_selection import GridSearchCV
 
 search = GridSearchCV(
     rs.ChainLadder(group_by=["company"], smoother=rs.WhittakerHenderson()),
-    {"smoother__lamb": [0.1, 1, 10, "reml"], "last_n": [None, 5]},
+    {"smoother__lamb": [0.03, 0.1, 1], "last_n": [None, 5]},
     cv=rs.DiagonalSplit(n_splits=3, group_by=["company"]),
     scoring=rs.make_scorer(mean_squared_error, cells="latest", by=["company"]),
 ).fit(X, y)
@@ -975,8 +996,7 @@ diagonal cannot see.
 5. **IBNR-RBNS models**, see [§14].
 6. **Plotting library and plot API**, see [§15].
 7. **Persistence format** and its version, see [§16].
-8. **Defaults of the smoother**, see [§10].
-9. **A parameter for the expected last lag**, see [§18].
+8. **A parameter for the expected last lag**, see [§18].
 
 ## 21. Out of scope for now
 

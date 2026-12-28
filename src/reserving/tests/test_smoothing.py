@@ -21,7 +21,9 @@ def raw(taylor_ashe):
 # Whittaker-Henderson
 # ----------------------------------------------------------------------------
 def test_whittaker_henderson_in_factors(taylor_ashe, raw):
-    cl = ChainLadder(smoother=WhittakerHenderson(lamb=10)).fit(*taylor_ashe)
+    cl = ChainLadder(smoother=WhittakerHenderson(lamb=10, start_dev=None)).fit(
+        *taylor_ashe
+    )
     factors = cl.factors_
     assert factors["source"].unique().to_list() == ["smoothed"]
     assert factors["f"].equals(factors["f_smooth"].alias("f"))
@@ -39,7 +41,7 @@ def test_whittaker_henderson_in_factors(taylor_ashe, raw):
 @pytest.mark.parametrize("lamb", [1e-3, 1, 1e3, "reml"])
 def test_whittaker_henderson_preserves_the_weighted_sum(raw, lamb, order):
     """With volume weights, moments below `order` of the factors are kept."""
-    smoother = WhittakerHenderson(lamb=lamb, order=order)
+    smoother = WhittakerHenderson(lamb=lamb, order=order, start_dev=None)
     dev, f, volume = (raw[c].to_numpy() for c in ("dev", "f", "volume"))
     smoothed = smoother.smooth(dev, f, volume)
     for power in range(order):
@@ -53,13 +55,17 @@ def test_whittaker_henderson_preserves_the_weighted_sum(raw, lamb, order):
 def test_whittaker_henderson_limits(raw):
     dev, f, volume = (raw[c].to_numpy() for c in ("dev", "f", "volume"))
     # No penalty returns the estimated factors.
-    assert_allclose(WhittakerHenderson(lamb=0).smooth(dev, f, volume), f, rtol=1e-12)
+    assert_allclose(
+        WhittakerHenderson(lamb=0, start_dev=None).smooth(dev, f, volume), f, rtol=1e-12
+    )
     # A large penalty of order 2 gives the weighted regression line.
-    smoothed = WhittakerHenderson(lamb=1e9).smooth(dev, f, volume)
+    smoothed = WhittakerHenderson(lamb=1e9, start_dev=None).smooth(dev, f, volume)
     line = np.polynomial.Polynomial.fit(dev, f, deg=1, w=np.sqrt(volume))(dev)
     assert_allclose(smoothed, line, rtol=1e-5)
     # ... and of order 1 the weighted mean.
-    smoothed = WhittakerHenderson(lamb=1e9, order=1).smooth(dev, f, volume)
+    smoothed = WhittakerHenderson(lamb=1e9, order=1, start_dev=None).smooth(
+        dev, f, volume
+    )
     assert_allclose(smoothed, np.average(f, weights=volume), rtol=1e-5)
 
 
@@ -70,7 +76,7 @@ def test_whittaker_henderson_does_not_depend_on_the_scale_of_the_volume(
 ):
     """E.g. claims in units or in thousands, a small or a large portfolio."""
     dev, f, volume = (raw[c].to_numpy() for c in ("dev", "f", "volume"))
-    smoother = WhittakerHenderson(lamb=lamb, order=order)
+    smoother = WhittakerHenderson(lamb=lamb, order=order, start_dev=None)
     expected = smoother.smooth(dev, f, volume / volume.mean())
     for scale in (1e-6, 1.0, 1e6):
         assert_allclose(smoother.smooth(dev, f, scale * volume), expected, rtol=1e-6)
@@ -81,7 +87,7 @@ def test_whittaker_henderson_does_not_depend_on_the_scale_of_the_volume(
 @pytest.mark.parametrize("lamb", [5.0, "reml"])
 def test_whittaker_henderson_is_scipy(raw, lamb):
     dev, f, volume = (raw[c].to_numpy() for c in ("dev", "f", "volume"))
-    weighted = WhittakerHenderson(lamb=lamb).smooth(dev, f, volume)
+    weighted = WhittakerHenderson(lamb=lamb, start_dev=None).smooth(dev, f, volume)
     # The weights are scaled to a mean of 1. Scaled in another way, they may
     # differ in the last bit. The optimiser of REML amplifies such a difference,
     # depending on the build of numpy and scipy.
@@ -89,7 +95,8 @@ def test_whittaker_henderson_is_scipy(raw, lamb):
         f, lamb=lamb, order=2, weights=volume / volume.mean()
     )
     assert_allclose(weighted, expected.x, rtol=1e-6 if lamb == "reml" else 1e-12)
-    unweighted = WhittakerHenderson(lamb=lamb, weights=None).smooth(dev, f, volume)
+    smoother = WhittakerHenderson(lamb=lamb, weights=None, start_dev=None)
+    unweighted = smoother.smooth(dev, f, volume)
     expected = whittaker_henderson(f, lamb=lamb, order=2)
     assert_allclose(unweighted, expected.x, rtol=1e-12)
     assert not np.allclose(weighted, unweighted)
@@ -116,6 +123,85 @@ def test_start_dev(taylor_ashe, raw):
     assert_frame_equal(factors, raw)
 
 
+def test_defaults_smooth_little_and_not_the_first_factors(taylor_ashe, raw):
+    """The defaults are a small penalty and a start after two origin periods."""
+    smoother = WhittakerHenderson()
+    assert (smoother.lamb, smoother.start_dev) == (0.03, "auto")
+    cl = ChainLadder(smoother=smoother).fit(*taylor_ashe)
+    factors = cl.factors_
+    # Yearly origin periods and yearly lags from 1 on: smoothing starts at lag 3.
+    assert factors.filter(source="estimated")["dev"].to_list() == [2]
+    assert factors.filter(source="smoothed")["dev"].to_list() == list(range(3, 11))
+    explicit = WhittakerHenderson(lamb=0.03, start_dev=3)
+    assert_frame_equal(
+        ChainLadder(smoother=explicit).fit(*taylor_ashe).factors_, factors
+    )
+    assert cl.smoothing_["lamb"].to_list() == [0.03]
+    # The smoothed factors stay close to the estimated ones.
+    late = factors.filter(source="smoothed")
+    assert not late["f"].equals(late["f_raw"].alias("f"))
+    assert_allclose(late["f"], late["f_raw"], rtol=0.02)
+    reserve = cl.predict_ultimate(total=True)["reserve"].item()
+    expected = ChainLadder().fit(*taylor_ashe).predict_ultimate(total=True)
+    assert_allclose(reserve, expected["reserve"].item(), rtol=0.01)
+
+
+@pytest.mark.parametrize(
+    ("origin_length", "first_dev", "expected"),
+    [(1, 1, 3), (1, 0, 2), (4, 1, 9), (4, 0, 8), (2, 1, 5), (12, 1, 25)],
+)
+def test_automatic_start_is_after_two_origin_periods(
+    origin_length, first_dev, expected
+):
+    """E.g. lag 3 for yearly and lag 9 for quarterly lags of yearly origins."""
+    n_origins = 30 // origin_length + 3
+    rng = np.random.default_rng(0)
+    rows = []
+    for origin in range(n_origins):
+        n_lags = origin_length * (n_origins - origin)
+        value = 100.0 * rng.uniform(0.9, 1.1)
+        for lag in range(n_lags):
+            value *= 1 + rng.uniform(0.9, 1.1) / (lag + 1) ** 1.5
+            rows.append((origin, first_dev + lag, value))
+    df = pl.DataFrame(rows, schema=["origin", "dev", "claims"], orient="row")
+    cl = ChainLadder(origin_length=origin_length, smoother=WhittakerHenderson())
+    factors = cl.fit(df.select("origin", "dev"), df["claims"]).factors_
+    assert factors.filter(source="smoothed")["dev"].min() == expected
+    assert factors.filter(source="estimated")["dev"].max() == expected - 1
+    # The same as the start given as a number.
+    explicit = WhittakerHenderson(start_dev=expected)
+    cl = ChainLadder(origin_length=origin_length, smoother=explicit)
+    assert_frame_equal(
+        cl.fit(df.select("origin", "dev"), df["claims"]).factors_, factors
+    )
+
+
+def test_automatic_start_per_group():
+    """Every group starts after two origin periods from its own first lag."""
+    motor = load_taylor_ashe()
+    late = load_mortgage().with_columns(pl.col("dev") + 3)
+    df = stack(motor=motor, late=late)
+    cl = ChainLadder(group_by="lob", smoother=WhittakerHenderson())
+    factors = cl.fit(df, df["claims"]).factors_.filter(source="smoothed")
+    assert factors.filter(lob="motor")["dev"].min() == 3
+    assert factors.filter(lob="late")["dev"].min() == 6
+
+
+def test_automatic_start_of_a_direct_call():
+    """Without an estimator, the first lag is the one before the first factor."""
+    dev = np.arange(2, 12)
+    f = 1 + 1 / dev**2.0
+    volume = np.ones(10)
+    smoothed = WhittakerHenderson().smooth(dev, f, volume)
+    assert np.isnan(smoothed[:1]).all()
+    assert np.isfinite(smoothed[1:]).all()
+    quarterly = WhittakerHenderson().smooth(dev, f, volume, origin_length=4)
+    assert np.isnan(quarterly[:7]).all()
+    assert np.isfinite(quarterly[7:]).all()
+    told = WhittakerHenderson().smooth(dev, f, volume, first_dev=0)
+    assert np.isfinite(told).all()
+
+
 def test_smoothing_per_group():
     df = stack(motor=load_taylor_ashe(), mortgage=load_mortgage())
     smoother = WhittakerHenderson()
@@ -132,7 +218,8 @@ def test_fitted_model_tells_what_the_smoother_estimated(taylor_ashe, raw):
     """In particular the penalty that REML chose, per group."""
     assert ChainLadder().fit(*taylor_ashe).smoothing_ is None
 
-    cl = ChainLadder(smoother=WhittakerHenderson(start_dev=4)).fit(*taylor_ashe)
+    smoother = WhittakerHenderson(lamb="reml", start_dev=4)
+    cl = ChainLadder(smoother=smoother).fit(*taylor_ashe)
     assert cl.smoothing_.schema == {"lamb": pl.Float64}
     f, volume = (raw[c].to_numpy()[2:] for c in ("f", "volume"))
     expected = whittaker_henderson(f, lamb="reml", weights=volume / volume.mean())
@@ -169,14 +256,14 @@ def test_reml_is_refused_with_a_lag_without_factor(taylor_ashe):
     """REML of scipy fails with a weight of zero and would smooth nothing."""
     X, y = taylor_ashe
     weight = X.select(w=pl.when(pl.col("dev") == 5).then(0.0).otherwise(1.0))["w"]
-    cl = ChainLadder(smoother=WhittakerHenderson())
+    cl = ChainLadder(smoother=WhittakerHenderson(lamb="reml"))
     with pytest.raises(ValueError, match="lamb='reml' cannot be used") as excinfo:
         cl.fit(X, y, sample_weight=weight)
     assert "here the lags [5]" in str(excinfo.value)
     # A number works, and so does a range without the lag.
     cl = ChainLadder(smoother=WhittakerHenderson(lamb=1.0))
     assert cl.fit(X, y, sample_weight=weight).factors_["f"].null_count() == 1
-    cl = ChainLadder(smoother=WhittakerHenderson(start_dev=6))
+    cl = ChainLadder(smoother=WhittakerHenderson(lamb="reml", start_dev=6))
     factors = cl.fit(X, y, sample_weight=weight).factors_
     assert factors.filter(source="smoothed")["dev"].to_list() == [6, 7, 8, 9, 10]
 
@@ -214,7 +301,7 @@ def test_smoother_that_only_has_the_method_smooth(taylor_ashe, raw):
 def test_smoother_bridges_a_lag_without_factor(taylor_ashe, raw):
     X, y = taylor_ashe
     weight = X.select(w=pl.when(pl.col("dev") == 6).then(0.0).otherwise(1.0))["w"]
-    cl = ChainLadder(smoother=WhittakerHenderson(lamb=2.0))
+    cl = ChainLadder(smoother=WhittakerHenderson(lamb=2.0, start_dev=None))
     factors = cl.fit(X, y, sample_weight=weight).factors_
     row = factors.filter(dev=6).row(0, named=True)
     # A missing factor stays missing, it is not invented by the smoother.
@@ -232,12 +319,17 @@ def test_smoother_bridges_a_lag_without_factor(taylor_ashe, raw):
 
 def test_whittaker_henderson_too_few_factors():
     X = pl.DataFrame({"origin": [1, 1, 1, 2, 2, 3], "dev": [1, 2, 3, 1, 2, 1]})
-    cl = ChainLadder(smoother=WhittakerHenderson())
+    cl = ChainLadder(smoother=WhittakerHenderson(start_dev=None))
     with pytest.raises(
         ValueError, match="Smoothing the development factors failed"
     ) as excinfo:
         cl.fit(X, [100.0, 150.0, 165.0, 80.0, 130.0, 50.0])
     assert "needs more than 2 development factors, got 2" in str(excinfo.value)
+    # The message says where smoothing started.
+    cl = ChainLadder(smoother=WhittakerHenderson())
+    with pytest.raises(ValueError, match="got 1 from development lag 3 on") as excinfo:
+        cl.fit(X, [100.0, 150.0, 165.0, 80.0, 130.0, 50.0])
+    assert "start_dev decides where smoothing starts" in str(excinfo.value)
     grouped = X.with_columns(lob=pl.lit("a"))
     cl = ChainLadder(group_by="lob", smoother=WhittakerHenderson())
     with pytest.raises(ValueError, match=r"failed for group \{'lob': 'a'\}"):
@@ -256,8 +348,10 @@ def test_whittaker_henderson_too_few_factors():
         ({"order": 1.5}, ValueError, "order must be a positive integer"),
         ({"order": True}, ValueError, "order must be a positive integer"),
         ({"weights": "equal"}, ValueError, "weights must be 'volume' or None"),
-        ({"start_dev": 2.5}, TypeError, "start_dev must be an integer or None"),
-        ({"start_dev": True}, TypeError, "start_dev must be an integer or None"),
+        ({"start_dev": 2.5}, TypeError, "start_dev must be an integer, 'auto' or"),
+        ({"start_dev": True}, TypeError, "start_dev must be an integer, 'auto' or"),
+        ({"start_dev": "4"}, ValueError, "start_dev must be an integer, 'auto' or"),
+        ({"start_dev": "Auto"}, ValueError, "start_dev must be an integer, 'auto'"),
     ],
 )
 def test_invalid_whittaker_henderson(taylor_ashe, params, error, match):
@@ -376,6 +470,9 @@ def test_exponential_decay_errors():
         ExponentialDecay().smooth(dev, below, np.ones(5))
     with pytest.raises(TypeError, match="start_dev must be an integer or None"):
         ExponentialDecay(start_dev="4").tail_factor(dev, growing[::-1])
+    # The automatic start is a parameter of WhittakerHenderson only.
+    with pytest.raises(TypeError, match="start_dev must be an integer or None"):
+        ExponentialDecay(start_dev="auto").smooth(dev, growing[::-1], np.ones(5))
 
 
 def test_smooth_called_directly():

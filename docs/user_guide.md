@@ -209,35 +209,55 @@ low. Longer origin periods or fewer groups are the better remedy.
 ## Smoothing
 
 Late development factors rest on few link ratios and are noisy. A smoother
-replaces the estimated factors by a smooth curve. `WhittakerHenderson` assumes no
-functional form. It weights every factor with its volume, and `lamb` sets the
-amount of smoothing.
+replaces the estimated factors by a regular pattern. `WhittakerHenderson`
+assumes no functional form, so it also follows factors that drop below 1. It
+weights every factor with its volume, and `lamb` sets the amount of smoothing.
 
 ```python exec="1" source="above" result="text" session="guide"
-smoother = rs.WhittakerHenderson(lamb=0.1, start_dev=4)
-smooth = rs.ChainLadder(smoother=smoother).fit(X, y)
+smooth = rs.ChainLadder(smoother=rs.WhittakerHenderson()).fit(X, y)
 print(smooth.factors_.select("dev", "f_raw", "f_smooth", "f", "source"))
 ```
 
-The first factors are much larger than the rest and usually well estimated, so
-`start_dev=4` leaves them as they are. Smoothed factors keep `sigma` and `se` of
-the estimated factors, which is an approximation.
+The defaults are cautious:
 
-By default, `lamb="reml"` chooses the amount of smoothing from the data, and
-`smoothing_` tells which value it chose. A triangle has few factors to choose
-from. Here, the choice is practically zero, i.e. no smoothing at all:
+- **Smoothing starts after two origin periods**, here at lag 3. The first
+  factors are large and do not follow the pattern of the later ones, and a
+  smoother distorts them. For yearly origin periods with quarterly lags, i.e.
+  `origin_length=4`, the default start is lag 9. `start_dev` sets another lag,
+  and `start_dev=None` smooths all lags.
+- **The penalty `lamb=0.03` is small.** The suitable amount depends on the unit
+  of the lags: quarterly lags tolerate values up to about 1, yearly lags do
+  not.
+
+Smoothed factors keep `sigma` and `se` of the estimated factors, which is an
+approximation.
+
+!!! note "What smoothing is good for"
+
+    Smoothing mainly improves what depends on single factors: the timing of the
+    cash flow and the factors of late lags. Ultimates gain little, because the
+    product of many factors already averages their noise. In simulations, the
+    mean squared error of the total ultimate went down by a few percent, more
+    for noisy triangles and hardly at all for stable ones.
+
+    A pattern that repeats within the origin period, e.g. more development in
+    the last quarter of every year, is no noise. Do not smooth then.
+
+`lamb="reml"` chooses the amount of smoothing from the data, and `smoothing_`
+tells which value it chose. This needs a long sequence of factors, about 20 or
+more. A small triangle has too few: REML then mostly chooses no smoothing at
+all, as here, or smooths a real feature of the pattern away.
 
 ```python exec="1" source="above" result="text" session="guide"
-chosen = rs.ChainLadder(smoother=rs.WhittakerHenderson(start_dev=4)).fit(X, y)
+chosen = rs.ChainLadder(smoother=rs.WhittakerHenderson(lamb="reml")).fit(X, y)
 print(f"lamb = {chosen.smoothing_['lamb'].item():.1e}")
 ```
 
 !!! warning "Check what a smoother does"
 
-    Compare `f_raw` and `f` and the reserves with and without smoothing.
-    Without `start_dev`, smoothing also moves the first factors, which can
-    change the youngest origin periods a lot. A large `lamb` can push late
-    factors below 1.
+    Compare `f_raw` and `f` and the reserves with and without smoothing. A
+    large `lamb` can push late factors below 1, and smoothing the first factors
+    can change the youngest origin periods a lot.
 
 ## Tail factor
 

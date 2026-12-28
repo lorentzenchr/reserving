@@ -28,10 +28,25 @@ from reserving._utils import (
 from reserving._validation import cast_keys
 
 
+def _first_dev(cells: pl.DataFrame, keys: Keys) -> dict[tuple, int]:
+    """First development lag of every group, by the values of the group columns."""
+    first = aggregate(cells, keys.groups, pl.col(keys.dev).min().alias("_first"))
+    return {tuple(row[:-1]): int(row[-1]) for row in first.iter_rows()}
+
+
 def apply_smoother(
-    factors: pl.DataFrame, smoother: Smoother, keys: Keys
+    factors: pl.DataFrame,
+    smoother: Smoother,
+    keys: Keys,
+    *,
+    cells: pl.DataFrame,
+    origin_length: int,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Smooth the estimated factors of every group separately.
+
+    A smoother with the method `smooth_with_details` is told the first
+    development lag of the group and `origin_length`, e.g. to decide where
+    smoothing starts. A smoother that only has `smooth` gets the factors alone.
 
     Returns
     -------
@@ -43,6 +58,7 @@ def apply_smoother(
         the method `smooth` gives no further columns.
     """
     factors = factors.sort(keys.lag)
+    first_dev = _first_dev(cells, keys)
     dev = factors[keys.dev].to_numpy()
     f_raw = factors["f_raw"].to_numpy()
     volume = factors["volume"].to_numpy()
@@ -59,7 +75,11 @@ def apply_smoother(
             try:
                 if callable(with_details):
                     smoothed[rows], estimated = with_details(
-                        dev[rows], f_raw[rows], volume[rows]
+                        dev[rows],
+                        f_raw[rows],
+                        volume[rows],
+                        first_dev=first_dev[tuple(group.values())],
+                        origin_length=origin_length,
                     )
                 else:
                     smoothed[rows] = smoother.smooth(

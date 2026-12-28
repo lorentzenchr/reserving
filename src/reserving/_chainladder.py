@@ -313,7 +313,13 @@ class ChainLadder(BaseDevelopmentEstimator):
         )
         smoothing = None
         if self.smoother is not None:
-            factors, smoothing = apply_smoother(factors, self.smoother, keys)
+            factors, smoothing = apply_smoother(
+                factors,
+                self.smoother,
+                keys,
+                cells=cells,
+                origin_length=self.origin_length,
+            )
         if self.factors is not None:
             factors = apply_overrides(factors, self.factors, keys, cells)
         if tail is not None:

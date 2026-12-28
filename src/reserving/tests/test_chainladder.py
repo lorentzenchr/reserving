@@ -1076,7 +1076,8 @@ def test_get_and_set_params():
         *["origin", "dev", "group_by", "origin_length"],
         *["alpha", "last_n", "smoother", "factors", "tail"],
     }
-    assert params["smoother__lamb"] == "reml"
+    assert params["smoother__lamb"] == 0.03
+    assert params["smoother__start_dev"] == "auto"
     assert params["tail__factor"] == 1.05
     cl.set_params(alpha=2, smoother__lamb=10.0, tail__se=0.01)
     assert cl.alpha == 2
