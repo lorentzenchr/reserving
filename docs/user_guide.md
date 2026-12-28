@@ -110,6 +110,16 @@ factors:
 print(cl.predict_ultimate(total=True, return_std=True))
 ```
 
+!!! note "What these numbers are"
+
+    - `reserve` is the ultimate minus the latest observed value. For a triangle
+      of paid claims, this is everything that is still to be paid. For a
+      triangle of incurred claims, the case reserves are already part of the
+      latest value, so it is the IBNR reserve only.
+    - `std` measures the uncertainty over the whole remaining development. It
+      is the square root of the mean squared error of prediction of the
+      ultimate, not the uncertainty of the result of the next year.
+
 ### The completed triangle
 
 `predict_development` returns every cell up to the end of development, observed
@@ -191,6 +201,11 @@ print(excluded.factors_.filter(pl.col("dev") == 4).select("dev", "n_links", "f")
 Because the weight is a column of your data, it stays with its cell when the
 triangle grows by the next diagonal.
 
+A link that starts from a value of zero or below has no link ratio, and `fit`
+refuses it. A weight of zero lets the fit run, but it is not a neutral repair:
+the claims that follow a zero are then left out of the factor, which becomes too
+low. Longer origin periods or fewer groups are the better remedy.
+
 ## Smoothing
 
 Late development factors rest on few link ratios and are noisy. A smoother
@@ -253,8 +268,21 @@ manual = rs.ChainLadder(factors=selected).fit(X, y)
 print(manual.factors_.select("dev", "f_raw", "f", "source").tail(3))
 ```
 
-The `factors_` of a fitted model has the right format. This applies the pattern
-of the full triangle to a young portfolio with three diagonals:
+A factor that is set this way has no `sigma` and `se`, unless the frame has these
+columns as well: the estimated values belong to the estimated factor. Standard
+errors are then refused for the origin periods that need the factor. To change a
+factor and keep its estimated uncertainty, start from the `factors_` of a fit:
+
+```python exec="1" source="above" result="text" session="guide"
+selected = cl.factors_.with_columns(
+    f=pl.when(pl.col("dev") == 9).then(1.06).otherwise("f")
+)
+manual = rs.ChainLadder(factors=selected).fit(X, y)
+print(manual.predict_ultimate(total=True, return_std=True))
+```
+
+The `factors_` of a fitted model always has the right format. This applies the
+pattern of the full triangle to a young portfolio with three diagonals:
 
 ```python exec="1" source="above" result="text" session="guide"
 young = df.filter(pl.col("origin") >= 8)
@@ -263,6 +291,10 @@ applied = rs.ChainLadder(factors=cl.factors_).fit(
 )
 print(applied.predict_ultimate(return_std=True))
 ```
+
+A borrowed pattern brings its `sigma` and `se` along. They only fit if the other
+data has the same unit, e.g. the same currency, and was fitted with the same
+`alpha`.
 
 The steps are always applied in the same order: estimate, smooth, override, tail.
 
@@ -283,7 +315,21 @@ print(grouped.predict_ultimate(total=True, return_std=True))
 ```
 
 All outputs carry the group columns, e.g. `grouped.factors_` has one row per line
-of business and lag. Triangles of different size are fine.
+of business and lag. Triangles of different size are fine. There is no total
+across groups: its standard error would need an assumption about the dependence
+between the triangles, which the model does not have.
+
+Among hundreds of triangles, a few usually cannot be fitted, and `fit` then
+raises for all of them. `rs.triangle_summary` describes every triangle in one
+row, so that these can be found and left out or repaired first:
+
+```python exec="1" source="above" result="text" session="guide"
+summary = rs.triangle_summary(both, group_by="lob", value="claims")
+print(summary.select("lob", "n_origins", "last_dev", "n_links", "n_not_positive"))
+```
+
+A triangle with `n_links` of 0 has no development factor, e.g. because it has a
+single diagonal. The other counts are explained in the API reference.
 
 The same mechanism handles several measures of one portfolio, such as paid and
 incurred claims, or claim numbers and claim amounts: put the measure into a column
@@ -330,6 +376,15 @@ print(combined.tail(4))
 
 The product of two predictions has no analytic standard error.
 
+!!! warning "Standard errors with weights"
+
+    Do not use the standard errors of the model `size` either. A weight is
+    also the precision of a link ratio, and future cells have a weight of 1.
+    With claim numbers as weights, the model therefore treats every future
+    average claim size as if it rested on a single claim. In general, with
+    weights other than 0 and 1 the standard errors depend on the scale of the
+    weights.
+
 ## Other period lengths
 
 If origin periods and development periods have different lengths, e.g. accident
@@ -364,7 +419,7 @@ was some diagonals ago and compare the predictions with what happened since.
 error, and `GridSearchCV` of scikit-learn does the rest.
 
 ```python exec="1" source="above" result="text" session="guide"
-from sklearn.metrics import mean_absolute_percentage_error
+from sklearn.metrics import mean_gamma_deviance
 from sklearn.model_selection import GridSearchCV
 
 search = GridSearchCV(
@@ -375,7 +430,7 @@ search = GridSearchCV(
         "smoother": [None, rs.WhittakerHenderson()],
     },
     cv=rs.DiagonalSplit(n_splits=3, group_by="lob"),
-    scoring=rs.make_scorer(mean_absolute_percentage_error, cells="latest"),
+    scoring=rs.make_scorer(mean_gamma_deviance, cells="latest"),
 )
 search.fit(both.drop("claims"), both["claims"])
 
@@ -389,6 +444,14 @@ print(results.sort("score", descending=True).head(5))
 scikit-learn maximises scores, so the scorer returns the negative error: the best
 model is at the top. `search.best_estimator_` is that model, refitted on all data.
 
+The two triangles differ in size by a factor of about 100, so the metric has to
+be a relative one. The Gamma deviance is one: it only depends on the ratio of
+prediction and actual value. Unlike the mean absolute percentage error, it also
+rewards the right target. Reserves are expected values, and the Gamma deviance,
+like the squared error, is minimised by the expected value. Absolute and
+percentage errors are minimised by a median-like value, which is too low for
+claims.
+
 The scorer offers several notions of error:
 
 | Argument | Choices |
@@ -400,15 +463,23 @@ The scorer offers several notions of error:
 
 !!! note "Read backtests with care"
 
-    A backtest uses truncated triangles, and a single triangle gives few test
-    cells. The scores above differ by little and rest on two triangles. Model
-    selection becomes convincing with many groups, not with many parameter values.
+    - A backtest uses truncated triangles, and a single triangle gives few test
+      cells. The scores above differ by little and rest on two triangles. Model
+      selection becomes convincing with many groups, not with many parameter
+      values.
+    - The ranking depends on the notion of error and on the splits. A model
+      that is best for one choice need not be for another.
+    - Only what the estimator estimates is refitted on every split. Fixed
+      inputs such as `factors` or a tail factor are not. If they were derived
+      from the whole triangle, the test cells have already been used.
 
 ## Saving a model
 
 A fitted `ChainLadder` holds only polars frames and plain parameters. It can be
-pickled, with the usual caveat that a pickle should only be loaded with the same
-versions of the packages. The fitted model contains the training cells.
+pickled, with the usual caveats: load a pickle only if you trust its source,
+because loading can run code, and only with the same versions of the packages.
+The fitted model contains the training cells, so a saved model is as
+confidential as the data.
 
 ```python exec="1" source="above" result="text" session="guide"
 import pickle

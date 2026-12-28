@@ -1,7 +1,8 @@
 # API design
 
-**Status:** proposal, 2026-12-22. Nothing described here is implemented yet.
-Items marked *open* still need a decision, see [§20].
+**Status:** the decisions of this document are implemented in version 0.1,
+see [§22] for what exists and what does not yet. Items marked *proposed* are
+designed but not built, items marked *open* still need a decision, see [§20].
 
 This document records the API design of `reserving`, the alternatives that were
 considered, and why they were rejected.
@@ -37,25 +38,25 @@ considered, and why they were rejected.
 |---|---|---|---|
 | Data container | Long polars frames, no triangle class | decided | [§4] |
 | Convenience | Helper functions for display, validation and conversion | decided | [§17] |
-| Sample unit | One row is one cell (origin, development lag) | proposed | [§5] |
-| Estimator contract | `fit(X, y, sample_weight)` with `X` = cell keys, `y` = cumulative claims | *open* | [§5] |
+| Sample unit | One row is one cell (origin, development lag) | decided | [§5] |
+| Estimator contract | `fit(X, y, sample_weight)` with `X` = cell keys, `y` = cumulative claims | decided | [§5] |
 | State | The fitted model stores the training cells | decided | [§5] |
-| Framework | scikit-learn estimator (`BaseEstimator`), hard dependency | *open* | [§5] |
-| Model composition | One estimator, with smoother and tail as parameter objects | proposed | [§6] |
+| Framework | scikit-learn estimator (`BaseEstimator`), hard dependency | decided | [§5] |
+| Model composition | One estimator, with smoother and tail as parameter objects | decided | [§6] |
 | Prediction | Several `predict_*` methods on the fitted model, no result object | decided | [§7] |
-| Weights | `sample_weight` is the user weight; volume enters through exposure and `alpha` | proposed | [§8] |
-| Overrides | A frame in the same format as `factors_` | proposed | [§8] |
-| Uncertainty | Mack (1999) recursion; explicit inputs where no estimator exists | proposed | [§9] |
+| Weights | `sample_weight` is the user weight; volume enters through exposure and `alpha` | decided; weights of future cells *open* | [§8] |
+| Overrides | A frame in the same format as `factors_` | decided | [§8] |
+| Uncertainty | Mack (1999) recursion; explicit inputs where no estimator exists | decided | [§9] |
 | Bootstrap | Meta-estimator with own resampling loop, after Mack | *open* | [§9] |
-| Smoothing | Parameter object; Whittaker-Henderson with optional weights | proposed | [§10] |
+| Smoothing | Parameter object; Whittaker-Henderson with optional weights | decided; defaults *open* | [§10] |
 | Hyperparameter search | `GridSearchCV` plus a diagonal splitter and a scorer factory | decided | [§11] |
 | Other one-step models | Separate estimator on a shared base, after chain ladder | *open* | [§12] |
 | Other exposure measures | Exposure is a column of `X`; shared internals take it from the start | proposed | [§13] |
-| Several measures | Independent measures through `group_by`; frequency-severity as two steps linked by the exposure | proposed | [§14] |
+| Several measures | Independent measures through `group_by`; frequency-severity as two steps linked by the exposure | decided; meta-estimator proposed | [§14] |
 | Diagnostics | Frames first, plots as thin optional layer | proposed | [§15] |
 | Persistence | Fitted state is only scalars, strings and frames; format chosen later | *open* | [§16] |
-| Granularity | Integer development lag plus `origin_length` | proposed | [§18] |
-| Many triangles | `group_by` in the core from the first version | *open* | [§18] |
+| Granularity | Integer development lag plus `origin_length` | decided | [§18] |
+| Many triangles | `group_by` in the core from the first version | decided | [§18] |
 | Dependencies | polars >= 2.0, scipy >= 1.18 | decided | [§19] |
 
 ## 3. The model
@@ -71,8 +72,21 @@ E[C_{i,j} \mid C_{i,j-1}] = f_j \, C_{i,j-1}, \qquad
 $$
 
 The pair $(C_{i,j-1}, C_{i,j})$ is called a *link*, and $F_{i,j} = C_{i,j} / C_{i,j-1}$
-its *link ratio*. The factor $f_j$ is the weighted least squares estimate of a
-regression through the origin of $C_{i,j}$ on $C_{i,j-1}$:
+its *link ratio*. The factor $f_j$ is a weighted least squares estimate. For
+every lag $j$ there is one regression with one row per link $i$ and a single
+coefficient $f_j$. With target $Y_i$, feature $X_i$ and weight $W_i$, it
+minimises $\sum_i W_i (Y_i - f_j X_i)^2$. The same estimate results from two
+formulations:
+
+| Formulation | Target $Y_i$ | Feature matrix $X$ | Weight $W_i$ |
+|---|---|---|---|
+| Regression through the origin | $C_{i,j}$ | One column $C_{i,j-1}$, no intercept | $w_{i,j} \, C_{i,j-1}^{\alpha - 2}$ |
+| Weighted mean of link ratios | $F_{i,j}$ | One column of ones, i.e. only an intercept | $w_{i,j} \, C_{i,j-1}^{\alpha}$ |
+
+In both, the weight is the inverse of the variance of the target. All lags can
+be estimated in one regression of the link ratios: the feature matrix is then
+the one-hot encoding of the lag, with one column and one coefficient per lag
+([§12]). The package uses the second formulation:
 
 $$
 \hat f_j = \frac{\sum_i w_{i,j} \, C_{i,j-1}^{\alpha} \, F_{i,j}}{\sum_i w_{i,j} \, C_{i,j-1}^{\alpha}},
@@ -84,24 +98,29 @@ $$
   average of link ratios, $\alpha = 2$ ordinary least squares through the origin.
 - $w_{i,j} \ge 0$ are user weights with default 1. A weight of 0 excludes a link.
 - $n_j$ is the number of links with positive weight.
+- $Y$, $X$ and $W$ are not the arguments of `fit`. There, `X` holds the keys of
+  the cells, `y` their cumulative claims and `sample_weight` the user weights
+  $w_{i,j}$. The estimator builds the links and the regression from them ([§5]).
 
 Prediction is the recursive application of the one-step prediction, starting from
 the latest observed cell of each origin:
 $\hat C_{i,j} = \hat f_j \, \hat C_{i,j-1}$.
 
-**Exposure view.** With the increment $X_{i,j} = C_{i,j} - C_{i,j-1}$ and the
+**Exposure view.** With the increment $\Delta C_{i,j} = C_{i,j} - C_{i,j-1}$ and the
 *exposure* $e_{i,j} = C_{i,j-1}$, the same model reads
 
 $$
-E[X_{i,j} \mid e_{i,j}] = m_j \, e_{i,j}, \qquad
-\operatorname{Var}[X_{i,j} \mid e_{i,j}] = \frac{\sigma_j^2 \, e_{i,j}^{2-\alpha}}{w_{i,j}},
+E[\Delta C_{i,j} \mid e_{i,j}] = m_j \, e_{i,j}, \qquad
+\operatorname{Var}[\Delta C_{i,j} \mid e_{i,j}] = \frac{\sigma_j^2 \, e_{i,j}^{2-\alpha}}{w_{i,j}},
 \qquad f_j = 1 + m_j .
 $$
 
-This is a ratio response $X_{i,j} / e_{i,j}$ with an exposure, as known from claims
-frequency models: for $\alpha = 1$ the exposure is the weight. Chain ladder is the
-case where the exposure is the previous cumulative value. It is unknown for
-future cells, which is why prediction is recursive.
+This is a third formulation of the same regression: the target is the ratio
+$\Delta C_{i,j} / e_{i,j}$, the feature matrix is a column of ones and the weight
+is $w_{i,j} \, e_{i,j}^{\alpha}$. Such a ratio with an exposure is known from
+claims frequency models: for $\alpha = 1$ the exposure is the weight. Chain
+ladder is the case where the exposure is the previous cumulative value. It is
+unknown for future cells, which is why prediction is recursive.
 
 Three consequences shape the API:
 
@@ -154,7 +173,7 @@ reused.
 | Origin period | Wide frame | One ultimate per row | No |
 | Whole triangle | Triangle class | One result per triangle | No |
 
-**Proposal: a row is a cell.** `predict` answers "what is the cumulative value of
+**Decision: a row is a cell.** `predict` answers "what is the cumulative value of
 this cell?" for every row it is given, so it never creates rows:
 
 | Row (origin $i$, lag $j$) | `predict` returns |
@@ -188,20 +207,20 @@ small, so the size of the estimator is not a concern. Two consequences:
 | `fit(df)` with the value column named in the constructor | One frame in | No `y_true`, so scikit-learn's standard scorers do not work |
 | **`fit(X, y)`**, `X` = key columns, `y` = cumulative claims | Standard scorers work unmodified; the scorer receives the keys with the test rows | One extra `select` for the user; `X` and `y` must stay row-aligned, so joins and filters have to be done before they are separated |
 
-**Proposal: `fit(X, y, sample_weight=None)`.** `X` holds the origin, the lag and the
+**Decision: `fit(X, y, sample_weight=None)`.** `X` holds the origin, the lag and the
 group columns. Further columns are ignored by chain ladder. Other estimators use
 them as exposure ([§13]) or as features ([§12]).
 
 ### 5.3 scikit-learn
 
-**Proposal:** estimators inherit from `sklearn.base.BaseEstimator`, so scikit-learn
-becomes a hard dependency. Smoothers and tails are parameter objects with
+**Decision:** estimators inherit from `sklearn.base.BaseEstimator`, so scikit-learn
+is a hard dependency. Smoothers and tails are parameter objects with
 `get_params`, so that nested parameters such as `smoother__lamb` can be tuned.
 
 The estimators follow scikit-learn's conventions (constructor only stores
 parameters, fitted attributes end with `_`, `clone` works). They deliberately do
-not follow its array contract: `X` must be a frame with named columns, so
-`check_estimator` is not expected to pass.
+not follow its array contract: `X` must be a frame with named columns. The
+estimator tags say so, and `check_estimator` then skips its checks on arrays.
 
 ### 5.4 Evidence from a prototype
 
@@ -236,7 +255,7 @@ attached to it as attributes, and the next step reads and modifies these
 attributes. This only works with a data object that can carry such attributes,
 i.e. a triangle class. A plain frame cannot.
 
-**Proposal: D.**
+**Decision: D.**
 
 ```python
 import reserving as rs
@@ -336,8 +355,17 @@ rejected for three reasons:
   volume-weighted chain ladder.
 
 Fully explicit weights remain possible: `alpha=0` with `sample_weight=s` gives
-$\hat f_j = \sum_i s_{i,j} F_{i,j} / \sum_i s_{i,j}$ for any $s$. Standard errors
-then assume a weight of 1 for future cells.
+$\hat f_j = \sum_i s_{i,j} F_{i,j} / \sum_i s_{i,j}$ for any $s$.
+
+**Weights of future cells.** A weight is also the precision of a link ratio,
+and future cells have a weight of 1. With weights other than 0 and 1, the
+standard errors therefore depend on the scale of the weights: multiplying all
+weights by 10 leaves the factors unchanged but not the standard errors. This is
+documented. It matters most for explicit weights such as claim numbers
+([§14]), where the right weight of a future cell is its predicted claim number.
+*Open:* an interface to pass the weights of future cells. It is the same
+question as the exposure of future cells ([§13]) and is to be solved with it,
+at the latest with the meta-estimator of [§14].
 
 ### 8.2 Selection
 
@@ -365,12 +393,20 @@ overrides = pl.DataFrame({"dev": [9, 10], "f": [1.010, 1.005]})
 cl = rs.ChainLadder(factors=overrides).fit(X, y)
 ```
 
-- Lags present in the frame replace the estimated or smoothed factor.
-- Missing `sigma` or `se` keep the estimated values. Passing `se=0` declares a
-  factor as known.
+- Lags present in the frame replace the estimated or smoothed factor. Lags
+  beyond the last observed lag extend the development and have to follow it
+  without a gap.
+- An overridden factor has the `sigma` and `se` of the frame and none
+  otherwise, so standard errors are refused for the cells that need it. The
+  estimated values describe the estimated factor, not the one that replaces
+  it. To change a factor and keep them, pass the `factors_` of a fit without
+  overrides with a changed `f`. Passing `se=0` declares a factor as known.
 - **Applying a fitted pattern to other data** is the same mechanism: pass
   `other.factors_` as `factors`. This covers fitting on market data or on last
-  quarter's triangle and applying the pattern to the current diagonal.
+  quarter's triangle and applying the pattern to the current diagonal. Its
+  `sigma` and `se` only carry over if the unit of the claims and `alpha` are
+  the same, which the package cannot check. A tail in `other.factors_`
+  together with the parameter `tail` is an error, as both would be applied.
 
 ## 9. Uncertainty
 
@@ -401,7 +437,7 @@ smoothed factors, and it yields a standard error for every future cell.
 |---|---|
 | Lag with a single link ($n_j = 1$) | $\hat\sigma_j$ is extrapolated with the rule of Mack (1993). Other rules can be added as an option. |
 | Tail factor | `sigma` and `se` must be given, or a rule must be chosen by name. Without them, point predictions work and `return_std=True` raises an error. |
-| Override | `sigma` and `se` from the override frame, otherwise the estimated values, see [§8]. |
+| Override | `sigma` and `se` from the override frame. Without them, point predictions work and `return_std=True` raises an error for the cells that need the factor, see [§8]. |
 | Smoothed factor | `sigma` and `se` of the raw fit are carried over. This is an approximation and is documented as such. The bootstrap repeats the smoothing in every replicate and does not need it. |
 
 ### 9.2 Bootstrap
@@ -443,6 +479,10 @@ separately.
 - Parametric curves such as exponential decay or inverse power. They can also
   extrapolate beyond the last lag and therefore serve as tail estimators.
 - A range (`start_dev`) restricts smoothing to later lags.
+
+*Open:* the defaults of `WhittakerHenderson`. Smoothing all lags moves the
+first factors, which are large and well estimated. The scale (the factor or
+$\log(f - 1)$), the weights and the default of `start_dev` are under study.
 
 A **tail** is one additional development step from the last lag $J$ to ultimate.
 It appears in `factors_` as lag $J + 1$ with `source = "tail"`.
@@ -500,6 +540,11 @@ search = GridSearchCV(
     scoring=rs.make_scorer(mean_squared_error, cells="latest", by=["company"]),
 ).fit(X, y)
 ```
+
+*Open:* the diagonals of `DiagonalSplit` are the same for all groups, i.e. a
+fold is one valuation date, while `last_n` counts from the latest diagonal of
+each group. For groups that end at different dates, the latest folds then test
+only some of the groups. A parameter could choose between the two.
 
 The splitter reads the key columns from `X` and never sees the estimator, so it
 needs the column names again: `group_by` whenever the estimator has it, `origin`
@@ -635,14 +680,14 @@ This is the same distinction as between the additive method and chain ladder in
 #### Variant A: average claim size per lag
 
 The claim number is the exposure $e_{i,j}$ of the claim amount. With the
-incremental amount $X_{i,j}$, this is the model of [§13]:
+incremental amount $\Delta C_{i,j}$, this is the model of [§13]:
 
 $$
-E[X_{i,j} \mid e_{i,j}] = s_j \, e_{i,j}, \qquad
-\hat s_j = \frac{\sum_i w_{i,j} \, e_{i,j}^{\alpha} \, (X_{i,j} / e_{i,j})}{\sum_i w_{i,j} \, e_{i,j}^{\alpha}} .
+E[\Delta C_{i,j} \mid e_{i,j}] = s_j \, e_{i,j}, \qquad
+\hat s_j = \frac{\sum_i w_{i,j} \, e_{i,j}^{\alpha} \, (\Delta C_{i,j} / e_{i,j})}{\sum_i w_{i,j} \, e_{i,j}^{\alpha}} .
 $$
 
-- The response $X_{i,j} / e_{i,j}$ is the average claim size of a cell, and $s_j$
+- The target $\Delta C_{i,j} / e_{i,j}$ is the average claim size of a cell, and $s_j$
   is the average claim size at lag $j$, the same for all origins.
 - For $\alpha = 1$, $\hat s_j$ is the total amount divided by the total claim
   number. The claim numbers are the weights, as in a severity model in pricing.
@@ -702,7 +747,9 @@ $$
   multiplied by the predicted claim numbers.
 - The natural weight of a link is the claim number, not the previous average
   claim size. This is the case of fully explicit weights of [§8]: `alpha=0`
-  with the claim numbers as `sample_weight`.
+  with the claim numbers as `sample_weight`. The standard errors of the average
+  claim size then depend on the scale of the claim numbers, as future cells
+  have a weight of 1 ([§8]).
 
 ```python
 numbers = rs.ChainLadder().fit(df.select(keys), df["count"])
@@ -731,8 +778,8 @@ the two models in the same way. It is more than a convenience:
   Its nested parameters, e.g. `frequency__last_n`, can be tuned.
 - **Uncertainty.** A bootstrap of the meta-estimator resamples both steps and so
   gives the uncertainty of the amounts that the single steps cannot give.
-- **Future cells.** It supplies the exposure of the cells that the `predict_*`
-  methods create, also when the exposure varies by lag.
+- **Future cells.** It supplies the exposure and the weights of the cells that
+  the `predict_*` methods create, also when they vary by lag.
 
 For variant A, the meta-estimator needs the estimator for known exposures and
 comes after it.
@@ -773,24 +820,11 @@ optional dependency. Users can therefore always plot with their own tools.
 - Diagnostics that need no model are helper functions ([§17]). The others take
   the fitted estimator as argument.
 
-**Prior art: model-diagnostics.** The package
-[model-diagnostics](https://github.com/lorentzenchr/model-diagnostics) by the
-same author follows the same principle and is the reference to learn from:
-
-| Design element of model-diagnostics | Relevance here |
-|---|---|
-| Pairs of functions: `compute_*` returns a polars frame, `plot_*` draws it | The same split as "frames first, plots second". Here most frames already exist as fitted attributes and `predict_*` methods. |
-| Plain `plot_*` functions with an `ax` argument, no display classes | Candidate for the plot API |
-| Backend selected globally with `set_config(plot_backend=...)` or `config_context`; a plot returns matplotlib axes or a plotly figure | Candidate; the return type depends on global state |
-| matplotlib is a required dependency, plotly an optional one | Here the proposal is that no plotting library is required |
-| Inputs are arrays (`y_obs`, `y_pred`, `feature`, `weights`) | Here the inputs are a fitted estimator or a frame with named columns |
-
-Which of these elements worked well and which did not is *open* and decides the
-two questions below.
-
 *Open:* the plotting library (matplotlib, plotly, or both) and the style of the
-plot API (plain functions, or display classes with `from_estimator` as in
-scikit-learn).
+plot API. Candidates are display classes with `from_estimator` as in
+scikit-learn, and plain `plot_*` functions with an `ax` argument and a globally
+selected backend as in
+[model-diagnostics](https://github.com/lorentzenchr/model-diagnostics).
 
 ## 16. Persistence
 
@@ -808,16 +842,36 @@ and no package-specific classes. This keeps every option below available.
 | msgspec | Typed and validated encoding of the parameters to JSON or MessagePack. The frames still need a table format, so it only covers the parameters. These are a handful of scalars and strings, which Python's `json` module can write and read, and which the constructors validate on loading. Its strengths, speed and schema validation, add little here, at the price of one more dependency. |
 | JSON plus Parquet | Parameters and class name as JSON, every frame as Parquet, in one directory or archive. Data only, no new dependency, and the factors stay readable for other tools and for auditors. The package has to maintain the format and its versions. |
 
-**Proposal:** keep the rule above now and choose the format after the first
-release. The outcome also depends on whether a human-readable format is required or not. Only skops was tried in the prototype.
+Three points guide the choice:
 
-A persisted model contains the training triangle.
+- **Safety is the main issue.** A saved model is passed between people and
+  systems, and loading it must not be able to run code. This rules out pickle
+  for anything but short-lived files of one's own.
+- **Human-readable formats have their appeal.** What can be read can be
+  reviewed before it is loaded, compared between two valuations, and audited
+  without the package. The parameters and the factors are small enough for
+  that.
+- **The stored training data is a problem.** A persisted model contains the
+  training triangle ([§5]). It therefore is as confidential as the claims data,
+  cannot be passed on without it, and falls under the same rules for retention
+  and deletion. A format could store the data apart from the model, or only
+  what prediction needs: the parameters, `factors_` and `latest_`.
+
+**A format version.** A format of the package's own should carry a version
+number that is independent of the version of the package, as the storage format
+of DuckDB does. Every release then states which format versions it reads and
+which one it writes, and loading a file of an unknown version fails with a
+clear message instead of a wrong result.
+
+**Proposal:** keep the rule above now and choose the format after the first
+release. Only skops was tried in the prototype.
 
 ## 17. Helper functions
 
 | Function | Purpose |
 |---|---|
 | `validate_triangle(df, ...)` | Raise early on duplicate cells, nulls, non-integer or non-consecutive lags |
+| `triangle_summary(df, ...)` | One row per triangle with its size and what is wrong with it, to find the triangles that cannot be fitted among many |
 | `to_wide(df, ...)` / `to_long(df, ...)` | Display as a triangle, and read triangles from spreadsheets |
 | `link_ratios(df, ...)` | Add previous value and link ratio per row |
 | `to_cumulative(df, ...)` / `to_incremental(df, ...)` | Convert between incremental and cumulative claims |
@@ -863,14 +917,17 @@ in one polars query for all groups. All output frames carry the group columns.
 
 - a previous value that is zero or negative: error that names the cells, unless
   their weight is 0. This holds for every $\alpha$, because neither the link
-  ratio nor its variance is meaningful then;
+  ratio nor its variance is meaningful then. Excluding such links is not a
+  neutral repair: it leaves the claims that follow a zero out of the factor.
+  The message says so and names alternatives;
 - a lag without any link with positive weight: no factor, and an error when a
   prediction needs it. The end of development is the later of the last observed
   lag and the last lag with a factor, so this includes the last lags.
   `predict(X)` only fails for the cells of `X` that need the missing factor,
   the methods without `X` fail if any origin needs it;
 - a group without any factor at all: error in `fit`, because every prediction
-  would silently equal the latest observed value;
+  would silently equal the latest observed value. `triangle_summary` lists such
+  groups beforehand;
 - a latest value that is zero or negative: warning in `fit`. Chain ladder
   develops it by multiplication, so the ultimate is zero or negative. Its
   standard error is NaN, also in the total of its group, because the variance of
@@ -879,6 +936,13 @@ in one polars query for all groups. All output frames carry the group columns.
   than in the training data: converted only between integer types and between
   string types, an error otherwise. A group 1.7 is not the group 1;
 - an origin in `X` at prediction time that was not in the training data: error.
+
+*Open:* consider a parameter that states the expected last lag. Today the end
+of development is derived from the data, as the later of the last observed lag
+and the last lag with a factor. Stating it would make the end explicit, would
+tell whether a young triangle is fully developed, and would detect an old
+origin period whose latest cells are missing, which the rule of the latest
+diagonal cannot see.
 
 ## 19. Dependencies
 
@@ -892,22 +956,22 @@ in one polars query for all groups. All output frames carry the group columns.
 
 ## 20. Open questions
 
-1. **`fit(X, y)` or `fit(df)`?** Proposed: `fit(X, y)`, see [§5].
-2. **Hard scikit-learn dependency.** Proposed: yes, see [§5].
-3. **`group_by` in the first version.** Proposed: yes. It is cheap for chain ladder,
-   hard to retrofit, and it covers several measures ([§14]).
-4. **Order of the extensions.** Proposed: chain ladder with Mack, overrides, tail,
-   smoothing and model selection first. Then bootstrap, general one-step models
-   ([§12]) and known exposures ([§13]), in an order still to be set.
-5. **Bootstrap.** Proposed: a meta-estimator for the full predictive
+1. **Order of the extensions.** Bootstrap, general one-step models ([§12]) and
+   known exposures ([§13]), in an order still to be set.
+2. **Bootstrap.** Proposed: a meta-estimator for the full predictive
    distribution, see [§9].
-6. **Date-typed origins.** Proposed: integers in the core and helpers at the
+3. **Date-typed origins.** Proposed: integers in the core and helpers at the
    boundary. Accepting dates directly is more convenient but needs a second
    parameter for the period length.
-7. **Exposure of future cells** when it varies by lag, see [§13].
-8. **IBNR-RBNS models**, see [§14].
-9. **Plotting library and plot API**, see [§15].
-10. **Persistence format**, see [§16].
+4. **Exposure and weights of future cells** when they vary by lag, see [§8]
+   and [§13].
+5. **IBNR-RBNS models**, see [§14].
+6. **Plotting library and plot API**, see [§15].
+7. **Persistence format** and its version, see [§16].
+8. **Defaults of the smoother**, see [§10].
+9. **Diagonals of `DiagonalSplit`** for groups that end at different dates,
+   see [§11].
+10. **A parameter for the expected last lag**, see [§18].
 
 ## 21. Out of scope for now
 
@@ -924,7 +988,7 @@ Version 0.1 implements:
 
 | Section | Implemented | Not yet |
 |---|---|---|
-| [§4], [§17] | Long frames; `validate_triangle`, `to_wide`, `to_long`, `to_cumulative`, `to_incremental`, `link_ratios`; two data sets | Helpers for dates and for individual claims |
+| [§4], [§17] | Long frames; `validate_triangle`, `triangle_summary`, `to_wide`, `to_long`, `to_cumulative`, `to_incremental`, `link_ratios`; two data sets | Helpers for dates and for individual claims |
 | [§5]–[§8] | `ChainLadder` with `alpha`, `last_n`, `sample_weight`, `group_by`, `origin_length`, overrides; all `predict_*` methods | |
 | [§9] | Standard errors of Mack (1993, 1999), per origin and total | Bootstrap |
 | [§10] | `WhittakerHenderson`, `ExponentialDecay`, `Tail` with a number or a curve | Other curves, e.g. inverse power |

@@ -11,7 +11,8 @@ errors of Mack, built on [polars](https://pola.rs) and
 - **Every step is visible.** The fitted model shows each development factor as
   estimated, as smoothed and as finally used, with the reason for the difference.
 - **Results are reproducible.** The tests reproduce the tables of Mack (1993, 1999)
-  and the R package ChainLadder to 10 significant digits.
+  to the printed digits, and `MackChainLadder` of the R package ChainLadder with
+  `est.sigma="Mack"` to 10 significant digits.
 
 ## Installation
 

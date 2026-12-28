@@ -11,7 +11,8 @@ errors of Mack, built on [polars](https://pola.rs) and
 - **Every step is visible.** The fitted model shows each development factor as
   estimated, as smoothed and as finally used, with the reason for the difference.
 - **Results are reproducible.** The tests reproduce the tables of Mack (1993, 1999)
-  and the R package ChainLadder to 10 significant digits.
+  to the printed digits, and `MackChainLadder` of the R package ChainLadder with
+  `est.sigma="Mack"` to 10 significant digits.
 
 ## Installation
 
@@ -48,6 +49,19 @@ cl = rs.ChainLadder(
 
 Model selection by backtesting works with `GridSearchCV` of scikit-learn, see
 `rs.DiagonalSplit` and `rs.make_scorer`.
+
+## Scope
+
+The package is young. Version 0.1 contains chain ladder and what belongs to it.
+
+- Standard errors are those of Mack: they measure the uncertainty of the
+  ultimate over the whole remaining development, not the one-year risk.
+- The reserve is the ultimate minus the latest observed value. For paid claims
+  this is the total outstanding amount, for incurred claims the IBNR reserve.
+- Triangles in one frame are independent of each other. There are no totals
+  across triangles and no joint models of paid and incurred claims.
+- Methods with an exposure, such as Bornhuetter-Ferguson, and the bootstrap are
+  planned, see the API design.
 
 ## Documentation
 
