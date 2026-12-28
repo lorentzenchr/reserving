@@ -26,11 +26,15 @@ class BaseSmoother(BaseEstimator, ABC):
     """Base class of all smoothers of development factors.
 
     A smoother is a parameter object of an estimator such as `ChainLadder`. It
-    holds no fitted state. Subclasses implement `_smooth` and store the
+    holds no fitted state: what it estimates is returned by
+    `smooth_with_details` and stored by the estimator. Subclasses implement
+    `_smooth`, list the names of its details in `_details` and store the
     parameter `start_dev`.
     """
 
     start_dev: int | None
+    # Names of what `_smooth` estimates, e.g. a penalty or curve parameters.
+    _details: tuple[str, ...] = ()
 
     def smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
         """Smooth the development factors of one triangle.
@@ -51,6 +55,26 @@ class BaseSmoother(BaseEstimator, ABC):
             Smoothed factors. NaN where a factor is not smoothed, i.e. before
             `start_dev` and where `f` is NaN.
         """
+        return self.smooth_with_details(dev, f, volume)[0]
+
+    def smooth_with_details(
+        self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray
+    ) -> tuple[np.ndarray, dict[str, float]]:
+        """Smooth the development factors of one triangle and say how.
+
+        Parameters
+        ----------
+        dev, f, volume : ndarray of shape (n_lags,)
+            As for `smooth`.
+
+        Returns
+        -------
+        smoothed : ndarray of shape (n_lags,)
+            As for `smooth`.
+        details : dict
+            What the smoother estimated for this triangle, e.g. the penalty
+            chosen by REML. NaN if nothing was smoothed.
+        """
         self._check_params()
         dev = np.asarray(dev)
         f = np.asarray(f, dtype=np.float64)
@@ -60,7 +84,7 @@ class BaseSmoother(BaseEstimator, ABC):
         if self.start_dev is not None:
             selected &= dev >= self.start_dev
         if not selected.any():
-            return smoothed
+            return smoothed, dict.fromkeys(self._details, np.nan)
         # Smoothers need equidistant lags, so the whole range from the first to
         # the last selected lag is passed on, including lags without factor.
         first, last = np.flatnonzero(selected)[[0, -1]]
@@ -68,16 +92,18 @@ class BaseSmoother(BaseEstimator, ABC):
         if np.any(np.diff(dev[part]) != 1):
             msg = "Smoothing needs consecutive development lags."
             raise ValueError(msg)
-        result = self._smooth(dev[part], f[part], volume[part])
+        result, details = self._smooth(dev[part], f[part], volume[part])
         smoothed[part] = np.where(np.isfinite(f[part]), result, np.nan)
-        return smoothed
+        return smoothed, details
 
     @abstractmethod
-    def _smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
+    def _smooth(
+        self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray
+    ) -> tuple[np.ndarray, dict[str, float]]:
         """Smooth the factors of a range of consecutive lags.
 
         `f` may contain NaN for lags without factor. The return value at these
-        positions is ignored.
+        positions is ignored. The second return value has the keys `_details`.
         """
 
     def _check_params(self) -> None:
@@ -100,8 +126,9 @@ class WhittakerHenderson(BaseSmoother):
     lamb : float or "reml", default="reml"
         Penalty strength. A larger value gives smoother factors, zero returns
         the estimated factors. The default ``"reml"`` chooses the value per
-        triangle by restricted maximum likelihood. A number is relative to a
-        mean weight of 1, see the Notes.
+        triangle by restricted maximum likelihood. The chosen value is in the
+        attribute `smoothing_` of the fitted estimator. A number is relative to
+        a mean weight of 1, see the Notes.
     order : int, default=2
         Order of the difference penalty. With 2, curvature is penalised and the
         factors approach a straight line as `lamb` grows.
@@ -187,7 +214,11 @@ class WhittakerHenderson(BaseSmoother):
             msg = f"weights must be 'volume' or None, got {self.weights!r}."
             raise ValueError(msg)
 
-    def _smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
+    _details = ("lamb",)
+
+    def _smooth(
+        self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray
+    ) -> tuple[np.ndarray, dict[str, float]]:
         has_factor = np.isfinite(f)
         if has_factor.sum() <= self.order:
             msg = (
@@ -207,7 +238,7 @@ class WhittakerHenderson(BaseSmoother):
         result = whittaker_henderson(
             signal, lamb=self.lamb, order=self.order, weights=weights
         )
-        return result.x
+        return result.x, {"lamb": float(result.lamb)}
 
 
 class ExponentialDecay(BaseSmoother):
@@ -272,7 +303,11 @@ class ExponentialDecay(BaseSmoother):
         slope, intercept = np.polyfit(dev[usable], np.log(f[usable] - 1.0), deg=1)
         return float(intercept), float(slope)
 
-    def _smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
+    _details = ("intercept", "slope")
+
+    def _smooth(
+        self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray
+    ) -> tuple[np.ndarray, dict[str, float]]:
         intercept, slope = self._fit(dev, f)
         not_above_one = np.isfinite(f) & (f <= 1)
         if not_above_one.any():
@@ -285,7 +320,8 @@ class ExponentialDecay(BaseSmoother):
                 "decrease there, this smoother is not suitable."
             )
             warnings.warn(msg, UserWarning, stacklevel=2)
-        return 1.0 + np.exp(intercept + slope * dev)
+        curve = 1.0 + np.exp(intercept + slope * dev)
+        return curve, {"intercept": intercept, "slope": slope}
 
     def tail_factor(self, dev: np.ndarray, f: np.ndarray) -> float:
         """Product of the extrapolated factors beyond the last development lag.

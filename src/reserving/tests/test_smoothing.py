@@ -128,6 +128,56 @@ def test_smoothing_per_group():
         )
 
 
+def test_fitted_model_tells_what_the_smoother_estimated(taylor_ashe, raw):
+    """In particular the penalty that REML chose, per group."""
+    assert ChainLadder().fit(*taylor_ashe).smoothing_ is None
+
+    cl = ChainLadder(smoother=WhittakerHenderson(start_dev=4)).fit(*taylor_ashe)
+    assert cl.smoothing_.schema == {"lamb": pl.Float64}
+    f, volume = (raw[c].to_numpy()[2:] for c in ("f", "volume"))
+    expected = whittaker_henderson(f, lamb="reml", weights=volume / volume.mean())
+    assert cl.smoothing_["lamb"].to_list() == [expected.lamb]
+    # Refitting with the stored penalty gives the same factors.
+    fixed = WhittakerHenderson(lamb=cl.smoothing_["lamb"].item(), start_dev=4)
+    again = ChainLadder(smoother=fixed).fit(*taylor_ashe)
+    assert_allclose(again.factors_["f"], cl.factors_["f"], rtol=1e-12)
+    assert again.smoothing_["lamb"].to_list() == [expected.lamb]
+
+    # One row per group, also for a group of which nothing is smoothed.
+    df = stack(motor=load_taylor_ashe(), mortgage=load_mortgage())
+    smoother = WhittakerHenderson(start_dev=10)
+    with pytest.raises(ValueError, match="needs more than 2 development factors"):
+        ChainLadder(group_by="lob", smoother=smoother).fit(df, df["claims"])
+    smoother = WhittakerHenderson(order=1, start_dev=8)
+    grouped = ChainLadder(group_by="lob", smoother=smoother).fit(df, df["claims"])
+    assert grouped.smoothing_.columns == ["lob", "lamb"]
+    assert grouped.smoothing_["lob"].to_list() == ["mortgage", "motor"]
+    assert grouped.smoothing_["lamb"].is_null().to_list() == [False, False]
+    young = df.filter((pl.col("lob") == "motor") | (pl.col("dev") <= 7))
+    grouped = ChainLadder(group_by="lob", smoother=smoother).fit(young, young["claims"])
+    assert grouped.smoothing_["lamb"].is_null().to_list() == [True, False]
+
+    # The parameters of a curve.
+    cl = ChainLadder(smoother=ExponentialDecay(start_dev=4)).fit(*taylor_ashe)
+    assert cl.smoothing_.columns == ["intercept", "slope"]
+    intercept, slope = cl.smoothing_.row(0)
+    late = cl.factors_.filter(pl.col("dev") >= 4)
+    assert_allclose(late["f"], 1 + np.exp(intercept + slope * late["dev"]), rtol=1e-12)
+
+
+def test_smoother_that_only_has_the_method_smooth(taylor_ashe, raw):
+    """The minimal protocol of a smoother."""
+
+    class Halfway:
+        def smooth(self, dev, f, volume):
+            return (f + 1) / 2
+
+    cl = ChainLadder(smoother=Halfway()).fit(*taylor_ashe)
+    assert_allclose(cl.factors_["f"], (raw["f"] + 1) / 2, rtol=1e-12)
+    assert cl.factors_["source"].unique().to_list() == ["smoothed"]
+    assert cl.smoothing_.shape == (1, 0)
+
+
 def test_smoother_bridges_a_lag_without_factor(taylor_ashe, raw):
     X, y = taylor_ashe
     weight = X.select(w=pl.when(pl.col("dev") == 6).then(0.0).otherwise(1.0))["w"]

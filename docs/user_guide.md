@@ -222,6 +222,14 @@ The first factors are much larger than the rest and usually well estimated, so
 `start_dev=4` leaves them as they are. Smoothed factors keep `sigma` and `se` of
 the estimated factors, which is an approximation.
 
+`smoothing_` tells what the smoother estimated, here the penalty `lamb` that was
+chosen for this triangle. Passing it as `WhittakerHenderson(lamb=...)` reproduces
+the result without a new search.
+
+```python exec="1" source="above" result="text" session="guide"
+print(smooth.smoothing_)
+```
+
 ## Tail factor
 
 The second triangle of Mack (1993) is not fully developed after 9 years. Mack

@@ -118,6 +118,13 @@ class ChainLadder(BaseDevelopmentEstimator):
         - `se`: standard error of the factor,
         - `source`: where `f` comes from, one of "estimated", "smoothed",
           "override", "tail".
+    smoothing_ : polars.DataFrame or None
+        What the smoother estimated, with one row per group: the group columns
+        and e.g. the penalty `lamb` that
+        [`WhittakerHenderson`][reserving.WhittakerHenderson] chose by REML, or
+        `intercept` and `slope` of
+        [`ExponentialDecay`][reserving.ExponentialDecay]. A value is null if
+        no factor of the group was smoothed. None without smoother.
     links_ : polars.DataFrame
         One row per link, i.e. per training cell with a previous cell, with the
         key columns and
@@ -304,8 +311,9 @@ class ChainLadder(BaseDevelopmentEstimator):
             se="se",
             source=pl.lit("estimated"),
         )
+        smoothing = None
         if self.smoother is not None:
-            factors = apply_smoother(factors, self.smoother, keys)
+            factors, smoothing = apply_smoother(factors, self.smoother, keys)
         if self.factors is not None:
             factors = apply_overrides(factors, self.factors, keys, cells)
         if tail is not None:
@@ -315,6 +323,7 @@ class ChainLadder(BaseDevelopmentEstimator):
         self._check_any_factor(factors, cells)
 
         self.factors_ = factors
+        self.smoothing_ = smoothing
         self.links_ = links.select(
             *keys.cell,
             "previous",

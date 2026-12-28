@@ -221,8 +221,10 @@ def _results(name: str) -> dict[str, pl.DataFrame]:
     scorer = make_scorer(mean_squared_error, scale="incremental", weighted=True)
     score = scorer(model, X[test], y[test], sample_weight=weight[test])
     by_group = make_scorer(mean_squared_error, cells="latest", by=[name])
+    assert cl.smoothing_ is not None
     results = {
         "factors": cl.factors_,
+        "smoothing": cl.smoothing_,
         "links": cl.links_,
         "development": cl.predict_development(return_std=True),
         "ultimate": cl.predict_ultimate(return_std=True),

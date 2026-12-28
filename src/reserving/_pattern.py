@@ -30,25 +30,46 @@ from reserving._validation import cast_keys
 
 def apply_smoother(
     factors: pl.DataFrame, smoother: Smoother, keys: Keys
-) -> pl.DataFrame:
-    """Smooth the estimated factors of every group separately."""
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Smooth the estimated factors of every group separately.
+
+    Returns
+    -------
+    factors : polars.DataFrame
+        The factors with the columns `f_smooth`, `f` and `source` updated.
+    details : polars.DataFrame
+        One row per group with the group columns and what the smoother
+        estimated, e.g. the penalty chosen by REML. A smoother that only has
+        the method `smooth` gives no further columns.
+    """
     factors = factors.sort(keys.lag)
     dev = factors[keys.dev].to_numpy()
     f_raw = factors["f_raw"].to_numpy()
     volume = factors["volume"].to_numpy()
     smoothed = np.full(factors.height, np.nan)
+    with_details = getattr(smoother, "smooth_with_details", None)
+    details = []
     # Warnings of the smoother are collected and reported once, with the group.
     noted: list[tuple[dict, str]] = []
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         for group, rows in group_slices(factors, keys.groups):
             n_before = len(caught)
+            estimated: dict[str, float] = {}
             try:
-                smoothed[rows] = smoother.smooth(dev[rows], f_raw[rows], volume[rows])
+                if callable(with_details):
+                    smoothed[rows], estimated = with_details(
+                        dev[rows], f_raw[rows], volume[rows]
+                    )
+                else:
+                    smoothed[rows] = smoother.smooth(
+                        dev[rows], f_raw[rows], volume[rows]
+                    )
             except ValueError as exc:
                 where = f" for group {group}" if group else ""
                 msg = f"Smoothing the development factors failed{where}: {exc}"
                 raise ValueError(msg) from exc
+            details.append({**group, **estimated})
             noted.extend((group, str(w.message)) for w in caught[n_before:])
     if noted:
         group, message = noted[0]
@@ -60,7 +81,7 @@ def apply_smoother(
             else ""
         )
         warnings.warn(f"{message}{where}{more}", UserWarning, stacklevel=3)
-    return factors.with_columns(
+    factors = factors.with_columns(
         f_smooth=pl.Series(smoothed, dtype=pl.Float64).fill_nan(None)
     ).with_columns(
         f=pl.coalesce("f_smooth", "f_raw"),
@@ -68,6 +89,14 @@ def apply_smoother(
         .then(pl.lit("smoothed"))
         .otherwise("source"),
     )
+    group_schema = {g: factors.schema[g] for g in keys.groups}
+    names = dict.fromkeys(name for row in details for name in row)
+    estimated_schema = dict.fromkeys(
+        [name for name in names if name not in group_schema], pl.Float64()
+    )
+    return factors, pl.DataFrame(
+        details, schema={**group_schema, **estimated_schema}
+    ).fill_nan(None)
 
 
 def apply_overrides(

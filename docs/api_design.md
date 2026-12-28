@@ -290,8 +290,10 @@ lag:
 | `source` | `"estimated"`, `"smoothed"`, `"override"` or `"tail"` |
 
 Other fitted attributes: `cells_` (the training cells), `latest_` (latest observed
-cell per origin) and `links_` (one row per link with previous value, link ratio,
-weight and standardised residual, for the diagnostics and the bootstrap).
+cell per origin), `links_` (one row per link with previous value, link ratio,
+weight and standardised residual, for the diagnostics and the bootstrap) and
+`smoothing_` (what the smoother estimated per group, e.g. the penalty chosen
+by REML).
 
 ## 7. Prediction
 
@@ -461,7 +463,9 @@ distribution for the process noise (England & Verrall, 2006).
 
 A **smoother** is a parameter object that maps the estimated factors of one
 triangle to smoothed factors. With `group_by`, every group is smoothed
-separately.
+separately. A smoother holds no fitted state. What it estimates, such as a
+penalty or the parameters of a curve, is returned to the estimator, which
+stores it in `smoothing_`.
 
 - `WhittakerHenderson(lamb="reml", order=2, weights="volume")` wraps
   `scipy.signal.whittaker_henderson`.
