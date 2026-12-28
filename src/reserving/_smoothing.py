@@ -138,7 +138,10 @@ class WhittakerHenderson(BaseSmoother):
         - ``"volume"``: the volume of every lag, i.e. the column `volume` of
           `factors_`. Factors that are estimated from more volume are followed
           more closely. The smoothed factors preserve the volume-weighted sum
-          of the estimated factors.
+          of the estimated factors. For ``alpha=1`` and weights of 0 and 1,
+          this is the total of the one-step predictions of the training
+          cells, which therefore still equals the total of their observed
+          values. It does not hold per origin period or per lag.
         - ``None``: every lag has the same weight.
     start_dev : int or None, default=None
         First development lag to smooth. Factors of earlier lags are left as
@@ -226,6 +229,16 @@ class WhittakerHenderson(BaseSmoother):
                 f"than {self.order} development factors, got {has_factor.sum()}."
             )
             raise ValueError(msg)
+        if isinstance(self.lamb, str) and not has_factor.all():
+            lags = [int(lag) for lag in dev[~has_factor]]
+            msg = (
+                "lamb='reml' cannot be used if a development lag within the "
+                f"smoothed range has no factor, here the lags {lags}: the "
+                "choice of lamb by REML fails with a weight of zero. Give lamb "
+                "as a number, or start smoothing after these lags with "
+                "start_dev."
+            )
+            raise ValueError(msg)
         weights = volume if self.weights == "volume" else np.ones_like(f)
         # A weight of zero lets the smoother bridge a lag without factor.
         weights = np.where(has_factor & np.isfinite(weights), weights, 0.0)
@@ -238,6 +251,12 @@ class WhittakerHenderson(BaseSmoother):
         result = whittaker_henderson(
             signal, lamb=self.lamb, order=self.order, weights=weights
         )
+        if not np.isfinite(result.x[has_factor]).all():
+            msg = (
+                "Whittaker-Henderson smoothing failed numerically and returned "
+                f"values that are not finite, with lamb={result.lamb!r}."
+            )
+            raise ValueError(msg)
         return result.x, {"lamb": float(result.lamb)}
 
 

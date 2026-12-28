@@ -210,11 +210,12 @@ low. Longer origin periods or fewer groups are the better remedy.
 
 Late development factors rest on few link ratios and are noisy. A smoother
 replaces the estimated factors by a smooth curve. `WhittakerHenderson` assumes no
-functional form; by default it chooses the amount of smoothing itself and weights
-every factor with its volume.
+functional form. It weights every factor with its volume, and `lamb` sets the
+amount of smoothing.
 
 ```python exec="1" source="above" result="text" session="guide"
-smooth = rs.ChainLadder(smoother=rs.WhittakerHenderson(start_dev=4)).fit(X, y)
+smoother = rs.WhittakerHenderson(lamb=0.1, start_dev=4)
+smooth = rs.ChainLadder(smoother=smoother).fit(X, y)
 print(smooth.factors_.select("dev", "f_raw", "f_smooth", "f", "source"))
 ```
 
@@ -222,13 +223,21 @@ The first factors are much larger than the rest and usually well estimated, so
 `start_dev=4` leaves them as they are. Smoothed factors keep `sigma` and `se` of
 the estimated factors, which is an approximation.
 
-`smoothing_` tells what the smoother estimated, here the penalty `lamb` that was
-chosen for this triangle. Passing it as `WhittakerHenderson(lamb=...)` reproduces
-the result without a new search.
+By default, `lamb="reml"` chooses the amount of smoothing from the data, and
+`smoothing_` tells which value it chose. A triangle has few factors to choose
+from. Here, the choice is practically zero, i.e. no smoothing at all:
 
 ```python exec="1" source="above" result="text" session="guide"
-print(smooth.smoothing_)
+chosen = rs.ChainLadder(smoother=rs.WhittakerHenderson(start_dev=4)).fit(X, y)
+print(f"lamb = {chosen.smoothing_['lamb'].item():.1e}")
 ```
+
+!!! warning "Check what a smoother does"
+
+    Compare `f_raw` and `f` and the reserves with and without smoothing.
+    Without `start_dev`, smoothing also moves the first factors, which can
+    change the youngest origin periods a lot. A large `lamb` can push late
+    factors below 1.
 
 ## Tail factor
 

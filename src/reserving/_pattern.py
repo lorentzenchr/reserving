@@ -69,6 +69,16 @@ def apply_smoother(
                 where = f" for group {group}" if group else ""
                 msg = f"Smoothing the development factors failed{where}: {exc}"
                 raise ValueError(msg) from exc
+            # NaN marks a factor that is not smoothed.
+            result = smoothed[rows]
+            if not (np.isnan(result) | ((result > 0) & np.isfinite(result))).all():
+                where = f" for group {group}" if group else ""
+                msg = (
+                    "The smoother returned development factors that are not "
+                    f"positive and finite{where}. Such a factor cannot develop "
+                    "claims. Smooth less, e.g. with a smaller lamb."
+                )
+                raise ValueError(msg)
             details.append({**group, **estimated})
             noted.extend((group, str(w.message)) for w in caught[n_before:])
     if noted:

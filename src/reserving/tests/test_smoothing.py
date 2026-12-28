@@ -165,6 +165,39 @@ def test_fitted_model_tells_what_the_smoother_estimated(taylor_ashe, raw):
     assert_allclose(late["f"], 1 + np.exp(intercept + slope * late["dev"]), rtol=1e-12)
 
 
+def test_reml_is_refused_with_a_lag_without_factor(taylor_ashe):
+    """REML of scipy fails with a weight of zero and would smooth nothing."""
+    X, y = taylor_ashe
+    weight = X.select(w=pl.when(pl.col("dev") == 5).then(0.0).otherwise(1.0))["w"]
+    cl = ChainLadder(smoother=WhittakerHenderson())
+    with pytest.raises(ValueError, match="lamb='reml' cannot be used") as excinfo:
+        cl.fit(X, y, sample_weight=weight)
+    assert "here the lags [5]" in str(excinfo.value)
+    # A number works, and so does a range without the lag.
+    cl = ChainLadder(smoother=WhittakerHenderson(lamb=1.0))
+    assert cl.fit(X, y, sample_weight=weight).factors_["f"].null_count() == 1
+    cl = ChainLadder(smoother=WhittakerHenderson(start_dev=6))
+    factors = cl.fit(X, y, sample_weight=weight).factors_
+    assert factors.filter(source="smoothed")["dev"].to_list() == [6, 7, 8, 9, 10]
+
+
+def test_smoothed_factors_must_be_positive(taylor_ashe):
+    class Negative:
+        def smooth(self, dev, f, volume):
+            return np.where(dev == 4, -0.5, np.nan)
+
+    with pytest.raises(ValueError, match="factors that are not positive and finite"):
+        ChainLadder(smoother=Negative()).fit(*taylor_ashe)
+
+    class Infinite(Negative):
+        def smooth(self, dev, f, volume):
+            return np.where(dev == 4, np.inf, f)
+
+    df = stack(motor=load_taylor_ashe(), mortgage=load_mortgage())
+    with pytest.raises(ValueError, match=r"for group \{'lob': 'mortgage'\}"):
+        ChainLadder(group_by="lob", smoother=Infinite()).fit(df, df["claims"])
+
+
 def test_smoother_that_only_has_the_method_smooth(taylor_ashe, raw):
     """The minimal protocol of a smoother."""
 

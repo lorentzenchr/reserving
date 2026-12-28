@@ -83,10 +83,10 @@ formulations:
 | Regression through the origin | $C_{i,j}$ | One column $C_{i,j-1}$, no intercept | $w_{i,j} \, C_{i,j-1}^{\alpha - 2}$ |
 | Weighted mean of link ratios | $F_{i,j}$ | One column of ones, i.e. only an intercept | $w_{i,j} \, C_{i,j-1}^{\alpha}$ |
 
-In both, the weight is the inverse of the variance of the target. All lags can
-be estimated in one regression of the link ratios: the feature matrix is then
-the one-hot encoding of the lag, with one column and one coefficient per lag
-([§12]). The package uses the second formulation:
+In both, the weight is proportional to the inverse of the variance of the
+target. All lags can be estimated in one regression of the link ratios: the
+feature matrix is then the one-hot encoding of the lag, with one column and one
+coefficient per lag ([§12]). The package uses the second formulation:
 
 $$
 \hat f_j = \frac{\sum_i w_{i,j} \, C_{i,j-1}^{\alpha} \, F_{i,j}}{\sum_i w_{i,j} \, C_{i,j-1}^{\alpha}},
@@ -470,7 +470,8 @@ stores it in `smoothing_`.
 - `WhittakerHenderson(lamb="reml", order=2, weights="volume")` wraps
   `scipy.signal.whittaker_henderson`.
   - `lamb="reml"` chooses the penalty per triangle by restricted maximum
-    likelihood. A number fixes it.
+    likelihood. A number fixes it. REML needs a factor at every lag of the
+    smoothed range, a number can bridge a lag without factor.
   - `weights="volume"` uses the column `volume` of `factors_`. The smoothed
     factors then preserve the volume-weighted sum of the factors.
   - `weights=None` smooths unweighted and gives every lag the same influence.
