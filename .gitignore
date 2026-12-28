@@ -172,3 +172,8 @@ cython_debug/
 # The environments of this project are managed by pixi and locked in pixi.lock.
 # A second lock file would drift from it.
 uv.lock
+
+# Smoothing studies: exported and generated data, and the output of the runs.
+# The scripts in studies/ recreate them.
+studies/**/data/
+studies/**/output/

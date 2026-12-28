@@ -78,7 +78,10 @@ In VS Code, select `.pixi/envs/default/bin/python` as the Python interpreter, or
 
 All modules are private. The public API is what `reserving/__init__.py` exports.
 The reasons behind the design are in
-[docs/explanation/api_design.md](docs/explanation/api_design.md).
+[docs/explanation/api_design.md](docs/explanation/api_design.md). The simulation
+studies behind the defaults of the smoother are in
+[studies/smoothing](studies/smoothing/README.md). They are scripts to run by
+hand, not part of the package or of the tests.
 
 ## Tests
 

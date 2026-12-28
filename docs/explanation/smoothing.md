@@ -81,8 +81,9 @@ smoothed factors, REML works well. With the 8 factors of a triangle of 10 years,
 it mostly chooses no smoothing at all, and sometimes it smooths a real feature
 of the pattern away. The default `lamb=0.03` is the cautious choice. For the
 total ultimate, it was never notably worse than no smoothing in either unit of
-the lags. For single origin periods it was worse in some settings, by up to
-27 %. It leaves some of the possible gain unused with quarterly lags, which
+the lags. For single origin periods it was worse in some settings, mostly by
+a few percent, and by 27 % for one long-tailed portfolio with yearly lags. It
+leaves some of the possible gain unused with quarterly lags, which
 tolerate values up to about 1. Cross-validation on diagonals with `GridSearchCV` is possible, but was
 as often worse as better.
 
