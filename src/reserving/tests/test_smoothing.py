@@ -164,13 +164,17 @@ def test_whittaker_henderson_too_few_factors():
 @pytest.mark.parametrize(
     ("params", "error", "match"),
     [
-        ({"lamb": -1.0}, ValueError, "lamb must be a non-negative number or 'reml'"),
-        ({"lamb": "gcv"}, ValueError, "lamb must be a non-negative number or 'reml'"),
-        ({"lamb": None}, ValueError, "lamb must be a non-negative number or 'reml'"),
+        ({"lamb": -1.0}, ValueError, "lamb must be a non-negative finite number"),
+        ({"lamb": "gcv"}, ValueError, "lamb must be a non-negative finite number"),
+        ({"lamb": None}, ValueError, "lamb must be a non-negative finite number"),
+        ({"lamb": float("inf")}, ValueError, "lamb must be a non-negative finite"),
+        ({"lamb": True}, ValueError, "lamb must be a non-negative finite number"),
         ({"order": 0}, ValueError, "order must be a positive integer"),
         ({"order": 1.5}, ValueError, "order must be a positive integer"),
+        ({"order": True}, ValueError, "order must be a positive integer"),
         ({"weights": "equal"}, ValueError, "weights must be 'volume' or None"),
         ({"start_dev": 2.5}, TypeError, "start_dev must be an integer or None"),
+        ({"start_dev": True}, TypeError, "start_dev must be an integer or None"),
     ],
 )
 def test_invalid_whittaker_henderson(taylor_ashe, params, error, match):

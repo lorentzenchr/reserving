@@ -45,6 +45,10 @@ Everything listed here is imported from the top level, e.g.
     options:
       heading_level: 3
 
+::: reserving.triangle_summary
+    options:
+      heading_level: 3
+
 ::: reserving.to_wide
     options:
       heading_level: 3

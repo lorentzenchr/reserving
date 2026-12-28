@@ -17,6 +17,7 @@ from reserving import (
     link_ratios,
     make_scorer,
     to_wide,
+    triangle_summary,
     validate_triangle,
 )
 from reserving._keys import RESERVED_NAMES, make_keys
@@ -76,6 +77,25 @@ def test_missing_key_column(df):
 def test_origin_and_dev_must_be_integer(df, column):
     with pytest.raises(TypeError, match="must have an integer dtype"):
         validate_triangle(df.with_columns(column), group_by="lob")
+
+
+@pytest.mark.parametrize("column", ["origin", "dev"])
+def test_origin_and_dev_must_fit_into_64_bits(df, column):
+    """No raw error of polars, and no silent wrap around of the calendar."""
+    with pytest.raises(TypeError, match="integer dtype of at most 64 bits"):
+        validate_triangle(df.with_columns(pl.col(column).cast(pl.Int128)))
+    too_large = df.with_columns(pl.col(column).cast(pl.UInt64) + 2**63)
+    with pytest.raises(ValueError, match="are too large"):
+        validate_triangle(too_large, group_by="lob")
+    with pytest.raises(ValueError, match="are too large"):
+        ChainLadder(group_by="lob").fit(too_large.drop("paid"), too_large["paid"])
+    with pytest.raises(ValueError, match="are too large"):
+        list(DiagonalSplit(1, group_by="lob").split(too_large))
+    # The limit depends on origin_length.
+    large = df.with_columns(pl.col("origin") + 2**60)
+    validate_triangle(large, group_by="lob")
+    with pytest.raises(ValueError, match="are too large"):
+        validate_triangle(large, group_by="lob", origin_length=4)
 
 
 @pytest.mark.parametrize("column", ["lob", "origin", "dev"])
@@ -142,8 +162,10 @@ def test_make_keys_errors():
         make_keys(1, "dev", None)
     with pytest.raises(TypeError, match="dev must be a column name"):
         make_keys("origin", None, None)
-    with pytest.raises(TypeError, match="group_by must be column names"):
-        make_keys("origin", "dev", ["lob", 2])
+    for group_by in (["lob", 2], 3, {"lob"}, iter(["lob"])):
+        with pytest.raises(TypeError, match="group_by must be a column name"):
+            make_keys("origin", "dev", group_by)
+    assert make_keys("origin", "dev", ("lob",)) == make_keys("origin", "dev", "lob")
     with pytest.raises(ValueError, match="must be different columns"):
         make_keys("origin", "origin", None)
     with pytest.raises(ValueError, match="must be different columns"):
@@ -184,7 +206,9 @@ def _results(name: str) -> dict[str, pl.DataFrame]:
     X, y = df.drop("claims"), df["claims"]
     weight = pl.Series(np.linspace(0.5, 2.0, df.height))
     validate_triangle(df, group_by=name, value="claims")
-    overrides = pl.DataFrame({name: ["motor"], "dev": [4], "f": [1.4]})
+    overrides = pl.DataFrame(
+        {name: ["motor"], "dev": [4], "f": [1.4], "sigma": [150.0], "se": [0.04]}
+    )
     cl = ChainLadder(
         group_by=name,
         last_n=6,
@@ -208,6 +232,9 @@ def _results(name: str) -> dict[str, pl.DataFrame]:
         "split": pl.DataFrame({"test": test}),
         "scores": pl.DataFrame({"s": [score, by_group(model, X[test], y[test])]}),
         "link_ratios": link_ratios(df, "claims", group_by=name),
+        "summary": triangle_summary(
+            df.with_columns(w=weight), group_by=name, value="claims", weight="w"
+        ),
         "wide": to_wide(df, "claims", group_by=name),
     }
     return {
@@ -275,3 +302,121 @@ def test_origin_periods_end_on_the_latest_diagonal():
     # cannot be told apart from one that is not followed any longer.
     older = pl.DataFrame({"origin": [2020] * 6, "dev": [1, 2, 3, 4, 5, 6]})
     assert validate_triangle(pl.concat([older, df]), origin_length=2) is None
+
+
+# ----------------------------------------------------------------------------
+# triangle_summary
+# ----------------------------------------------------------------------------
+def _triangles_with_problems() -> pl.DataFrame:
+    """Taylor/Ashe in several variants, each with one problem, as groups."""
+    ta = load_taylor_ashe()
+    is_cell = lambda origin, dev: (pl.col("origin") == origin) & (pl.col("dev") == dev)
+    variants = {
+        "fine": ta,
+        "single diagonal": ta.filter(pl.col("dev") == 1),
+        "single cell": ta.head(1),
+        "duplicates": pl.concat([ta, ta.head(2)]),
+        "gap": ta.filter(~is_cell(3, 4)),
+        "short origin": ta.filter(~is_cell(5, 6)),
+        "previous value of zero": ta.with_columns(
+            claims=pl.when(is_cell(9, 1)).then(0.0).otherwise("claims")
+        ),
+        "no link into the last lag": ta,
+    }
+    df = stack(**variants)
+    excluded = (pl.col("lob") == "no link into the last lag") & (pl.col("dev") == 10)
+    return df.with_columns(w=pl.when(excluded).then(0.0).otherwise(1.0))
+
+
+def test_triangle_summary():
+    df = _triangles_with_problems()
+    summary = triangle_summary(df, group_by="lob", value="claims", weight="w")
+    assert summary["lob"].to_list() == sorted(df["lob"].unique())
+    assert summary.columns == [
+        *["lob", "n_origins", "n_cells", "first_dev", "last_dev"],
+        *["n_duplicates", "n_gaps", "n_short_origins"],
+        *["n_links", "n_missing_factors", "n_not_positive"],
+    ]
+    rows = {row["lob"]: row for row in summary.iter_rows(named=True)}
+    counts = ["n_duplicates", "n_gaps", "n_short_origins"]
+    counts += ["n_missing_factors", "n_not_positive"]
+    fine = rows["fine"]
+    assert fine == {
+        "lob": "fine",
+        "n_origins": 10,
+        "n_cells": 55,
+        "first_dev": 1,
+        "last_dev": 10,
+        "n_links": 45,
+        **dict.fromkeys(counts, 0),
+    }
+    # Every other group differs from it in the count of its problem.
+    expected = {
+        "single diagonal": {"n_cells": 10, "last_dev": 1, "n_links": 0},
+        "single cell": {"n_origins": 1, "n_cells": 1, "last_dev": 1, "n_links": 0},
+        "gap": {"n_cells": 54, "n_gaps": 1, "n_links": 43},
+        "short origin": {"n_cells": 54, "n_short_origins": 1, "n_links": 44},
+        "previous value of zero": {"n_not_positive": 1},
+        "no link into the last lag": {"n_links": 44, "n_missing_factors": 1},
+    }
+    for lob, difference in expected.items():
+        assert rows[lob] == {**fine, "lob": lob, **difference}
+    assert rows["duplicates"]["n_duplicates"] == 4
+
+    # Without groups, values and weights.
+    plain = triangle_summary(load_taylor_ashe())
+    assert plain.row(0, named=True) == {
+        key: value
+        for key, value in fine.items()
+        if key not in ("lob", "n_not_positive")
+    }
+    # The type of the lag is kept.
+    small = df.with_columns(pl.col("dev").cast(pl.UInt8))
+    assert triangle_summary(small, group_by="lob").schema["last_dev"] == pl.UInt8
+
+
+def test_triangle_summary_agrees_with_the_estimator():
+    """The counts tell what `fit` and `predict_ultimate` do with a group."""
+    df = _triangles_with_problems()
+    summary = triangle_summary(df, group_by="lob", value="claims", weight="w")
+
+    def fit(group: pl.DataFrame) -> ChainLadder:
+        X, y = group.select("lob", "origin", "dev"), group["claims"]
+        return ChainLadder(group_by="lob").fit(X, y, sample_weight=group["w"])
+
+    for row in summary.iter_rows(named=True):
+        group = df.filter(lob=row["lob"])
+        invalid = row["n_duplicates"] + row["n_gaps"] + row["n_short_origins"]
+        if invalid or row["n_links"] == 0 or row["n_not_positive"]:
+            with pytest.raises(ValueError):
+                fit(group)
+        elif row["n_missing_factors"]:
+            with pytest.raises(ValueError, match="needs a development factor"):
+                fit(group).predict_ultimate()
+        else:
+            assert fit(group).predict_ultimate().height == row["n_origins"]
+
+    # Leave out the groups that `fit` would refuse.
+    counts = ["n_duplicates", "n_gaps", "n_short_origins", "n_not_positive"]
+    good = summary.filter((pl.sum_horizontal(counts) == 0) & (pl.col("n_links") > 0))
+    assert good["lob"].to_list() == ["fine", "no link into the last lag"]
+    cl = fit(df.join(good, on="lob", how="semi"))
+    assert cl.factors_["lob"].n_unique() == 2
+
+
+def test_triangle_summary_errors(df):
+    with pytest.raises(ValueError, match=r"df is missing the columns \['lob'\]"):
+        triangle_summary(df.drop("lob"), group_by="lob")
+    with pytest.raises(TypeError, match="must have an integer dtype"):
+        triangle_summary(df.with_columns(pl.col("dev").cast(pl.Float64)))
+    with pytest.raises(ValueError, match="origin_length must be a positive integer"):
+        triangle_summary(df, origin_length=0)
+    for argument in ("value", "weight"):
+        with pytest.raises(ValueError, match="df is missing the column 'claims'"):
+            triangle_summary(df, **{argument: "claims"})
+        with pytest.raises(TypeError, match="lob must be numeric"):
+            triangle_summary(df, **{argument: "lob"})
+    with pytest.raises(ValueError, match="paid must not contain null, NaN"):
+        triangle_summary(df.with_columns(paid=pl.lit(float("nan"))), value="paid")
+    with pytest.raises(ValueError, match="Column 'paid' must not be negative"):
+        triangle_summary(df.with_columns(-pl.col("paid")), weight="paid")

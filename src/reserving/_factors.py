@@ -61,9 +61,13 @@ def check_exposure(links: pl.DataFrame, keys: Keys, *, what: str) -> None:
     if invalid.height > 0:
         msg = (
             f"{what} must be positive for every link with positive weight. "
-            "Otherwise the link ratio or its variance is not defined. Exclude "
-            "these cells with a sample_weight of 0, or correct the data:"
-            f"{describe_rows(invalid.select(*keys.cell, 'exposure', 'weight'))}"
+            "Otherwise the link ratio or its variance is not defined:"
+            f"{describe_rows(invalid.select(*keys.cell, 'exposure', 'weight'))}\n"
+            "A sample_weight of 0 on these cells excludes the links. Note that "
+            "this biases the factor of the lag: the claims that follow a value of "
+            "zero are left out of the estimation, but they will occur again. "
+            "Alternatives are longer origin periods, fewer groups, or a later "
+            "first development lag."
         )
         raise ValueError(msg)
 
@@ -119,6 +123,27 @@ def estimate_rates(links: pl.DataFrame, keys: Keys, *, alpha: float) -> pl.DataF
     )
 
 
+def check_finite(rates: pl.DataFrame, keys: Keys, *, alpha: float) -> None:
+    """Raise if the estimation overflowed, e.g. for an extreme alpha.
+
+    A NaN would otherwise travel on silently into predictions and standard
+    errors.
+    """
+    columns = ["volume", "rate", "sigma", "se"]
+    not_finite = rates.filter(
+        pl.any_horizontal(pl.col(c).is_nan() | pl.col(c).is_infinite() for c in columns)
+    )
+    if not_finite.height > 0:
+        msg = (
+            "The development factors or their standard errors cannot be "
+            f"computed with alpha={alpha:g}: the numbers are too large or too "
+            "small for floating point arithmetic. The volume of a link is its "
+            "previous value to the power of alpha. Affected lags:"
+            f"{describe_rows(not_finite.select(*keys.lag, *columns))}"
+        )
+        raise ValueError(msg)
+
+
 def _extrapolate_sigma2(rates: pl.DataFrame, keys: Keys) -> pl.DataFrame:
     """Fill sigma^2 of lags with a single link by the rule of Mack (1993).
 
@@ -131,8 +156,15 @@ def _extrapolate_sigma2(rates: pl.DataFrame, keys: Keys) -> pl.DataFrame:
     filled one after the other. Lags without two preceding values stay null.
     `rates` must be sorted by group and lag.
     """
-    one_before = over(pl.col("sigma2").shift(1), keys.groups)
-    two_before = over(pl.col("sigma2").shift(2), keys.groups)
+    # `rates` has no row for a lag that no link leads to, so the rows before
+    # are not necessarily the lags before.
+    lag = pl.col(keys.dev).cast(pl.Int64)
+    one_before = over(
+        pl.when(lag.shift(1) == lag - 1).then(pl.col("sigma2").shift(1)), keys.groups
+    )
+    two_before = over(
+        pl.when(lag.shift(2) == lag - 2).then(pl.col("sigma2").shift(2)), keys.groups
+    )
     rule = (
         pl.when(two_before == 0)
         .then(0.0)

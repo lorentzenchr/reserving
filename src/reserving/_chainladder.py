@@ -4,22 +4,31 @@ from __future__ import annotations
 
 import math
 import warnings
-from numbers import Integral, Real
+from collections.abc import Sequence
+from typing import Self
 
 import polars as pl
+from numpy.typing import ArrayLike
 
 from reserving._base import BaseDevelopmentEstimator
 from reserving._factors import (
     build_links,
     check_exposure,
+    check_finite,
     estimate_rates,
     restrict_to_last_diagonals,
     standardised_residuals,
 )
-from reserving._pattern import append_tail, apply_overrides, apply_smoother
+from reserving._pattern import (
+    append_tail,
+    apply_overrides,
+    apply_smoother,
+    check_no_second_tail,
+)
 from reserving._projection import Projection, project
+from reserving._smoothing import Smoother
 from reserving._tail import Tail
-from reserving._utils import describe_rows
+from reserving._utils import describe_rows, is_integer, is_real
 
 
 class ChainLadder(BaseDevelopmentEstimator):
@@ -83,12 +92,12 @@ class ChainLadder(BaseDevelopmentEstimator):
     factors : polars.DataFrame or None, default=None
         Factors that replace the estimated or smoothed ones, e.g. selected by
         judgement or estimated on other data. The frame needs the development
-        lag column and the column `f`. The optional columns `sigma` and `se`
-        replace the estimated values as well, where they are not null. If the
-        frame has group columns, the factors apply to these groups, otherwise
-        to all. Rows of groups that are not in the training data are ignored.
-        Lags beyond the last observed lag extend the development. The
-        attribute `factors_` of a fitted estimator has the required format.
+        lag column and the column `f`, and optionally the columns `sigma` and
+        `se`, see the Notes. If the frame has group columns, the factors apply
+        to these groups, otherwise to all. Rows of groups that are not in the
+        training data are ignored. Lags beyond the last observed lag extend the
+        development, they have to follow it without a gap. The attribute
+        `factors_` of a fitted estimator has the required format.
     tail : float, Tail or None, default=None
         Tail factor for the development beyond the last lag, either as number
         or as [`Tail`][reserving.Tail], which can also carry its uncertainty.
@@ -141,9 +150,21 @@ class ChainLadder(BaseDevelopmentEstimator):
       preceding lags by the rule of Mack (1993).
     - A smoothed factor keeps `sigma` and `se` of the estimated factor. This is
       an approximation.
-    - For overridden factors and for the tail, they have to be supplied.
-      Otherwise the estimated values are used where they exist, and standard
-      errors are refused where they do not.
+    - For a factor given by `factors` and for the tail, they have to be
+      supplied. Otherwise standard errors are refused for the cells that need
+      this factor. The estimated `sigma` and `se` are not used, because they
+      describe the estimated factor, not the one that replaces it. To change
+      a factor and keep them, pass the `factors_` of a fit without `factors`
+      with a changed column `f`.
+    - `sigma` and `se` of another estimator, i.e. `factors=other.factors_`, are
+      only meaningful if the other data has the same unit, e.g. the same
+      currency, and the same `alpha`. The package cannot check this.
+
+    The standard errors are those of Mack: the root of the mean squared error
+    of prediction of the ultimate, over the whole remaining development. They
+    are not the uncertainty of the result of the next year. Future cells have
+    a weight of 1, so with a `sample_weight` other than 0 and 1 the standard
+    errors depend on the scale of the weights, see `fit`.
 
     References
     ----------
@@ -189,16 +210,16 @@ class ChainLadder(BaseDevelopmentEstimator):
     def __init__(
         self,
         *,
-        origin="origin",
-        dev="dev",
-        group_by=None,
-        origin_length=1,
-        alpha=1.0,
-        last_n=None,
-        smoother=None,
-        factors=None,
-        tail=None,
-    ):
+        origin: str = "origin",
+        dev: str = "dev",
+        group_by: str | Sequence[str] | None = None,
+        origin_length: int = 1,
+        alpha: float = 1.0,
+        last_n: int | None = None,
+        smoother: Smoother | None = None,
+        factors: pl.DataFrame | None = None,
+        tail: float | Tail | None = None,
+    ) -> None:
         self.origin = origin
         self.dev = dev
         self.group_by = group_by
@@ -209,7 +230,9 @@ class ChainLadder(BaseDevelopmentEstimator):
         self.factors = factors
         self.tail = tail
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(
+        self, X: pl.DataFrame, y: ArrayLike, sample_weight: ArrayLike | None = None
+    ) -> Self:
         """Estimate the development factors.
 
         Parameters
@@ -268,6 +291,7 @@ class ChainLadder(BaseDevelopmentEstimator):
         )
         check_exposure(links, keys, what="The previous cumulative value")
         rates = estimate_rates(links, keys, alpha=alpha)
+        check_finite(rates, keys, alpha=alpha)
 
         factors = rates.select(
             *keys.lag,
@@ -285,6 +309,8 @@ class ChainLadder(BaseDevelopmentEstimator):
         if self.factors is not None:
             factors = apply_overrides(factors, self.factors, keys, cells)
         if tail is not None:
+            if self.factors is not None:
+                check_no_second_tail(self.factors)
             factors = append_tail(factors, tail, keys, cells)
         self._check_any_factor(factors, cells)
 
@@ -303,24 +329,19 @@ class ChainLadder(BaseDevelopmentEstimator):
     def _check_params(self) -> tuple[float, Tail | None]:
         """Validate the parameters and return alpha and the tail in normal form."""
         self._check_origin_length()
-        if (
-            isinstance(self.alpha, bool)
-            or not isinstance(self.alpha, Real)
-            or not math.isfinite(self.alpha)
-        ):
+        if not is_real(self.alpha) or not math.isfinite(self.alpha):
             msg = f"alpha must be a finite number, got {self.alpha!r}."
             raise ValueError(msg)
-        if self.last_n is not None and (
-            not isinstance(self.last_n, Integral) or self.last_n < 1
-        ):
+        if self.last_n is not None and (not is_integer(self.last_n) or self.last_n < 1):
             msg = f"last_n must be a positive integer or None, got {self.last_n!r}."
             raise ValueError(msg)
-        if self.smoother is not None and not callable(
-            getattr(self.smoother, "smooth", None)
+        if self.smoother is not None and (
+            isinstance(self.smoother, type)
+            or not callable(getattr(self.smoother, "smooth", None))
         ):
             msg = (
-                "smoother must be a smoother such as WhittakerHenderson or None, "
-                f"got {self.smoother!r}."
+                "smoother must be a smoother such as WhittakerHenderson() or "
+                f"None, got {self.smoother!r}."
             )
             raise TypeError(msg)
         if self.factors is not None and not isinstance(self.factors, pl.DataFrame):
@@ -330,8 +351,8 @@ class ChainLadder(BaseDevelopmentEstimator):
             )
             raise TypeError(msg)
         tail = self.tail
-        if isinstance(tail, Real) and not isinstance(tail, bool):
-            tail = Tail(tail)
+        if is_real(tail):
+            tail = Tail(tail)  # type: ignore[arg-type]
         if tail is not None:
             if not isinstance(tail, Tail):
                 msg = f"tail must be a number, a Tail or None, got {self.tail!r}."

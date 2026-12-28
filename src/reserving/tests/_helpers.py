@@ -147,3 +147,116 @@ def manual_fit(
         result["n_links"].append(n_links)
         result["sigma"].append(sigma)
     return result
+
+
+def reference_chain_ladder(
+    cells: Sequence[tuple[int, int, float, float]], alpha: float
+) -> dict:
+    """Chain ladder with the recursion of Mack (1999) for one triangle of any shape.
+
+    This is an independent implementation for tests with plain loops over
+    dictionaries. Origin periods may start and end at any lag, and a weight of
+    zero excludes a link.
+
+    Parameters
+    ----------
+    cells : sequence of tuples (origin, lag, value, weight)
+        The observed cells. The weight belongs to the link into the cell.
+    alpha : float
+        Variance exponent.
+
+    Returns
+    -------
+    dict
+        factors: mapping lag -> dict with f, sigma2 (None if unknown), volume
+            and n_links, for every lag with a link of positive weight;
+        ultimate: mapping origin -> ultimate, None if a factor is missing;
+        variance: mapping origin -> variance of the ultimate, None if a factor
+            or a sigma is missing;
+        total_variance: variance of the sum of all ultimates, or None.
+    """
+    observed: dict[int, dict[int, tuple[float, float]]] = {}
+    for origin, lag, value, weight in cells:
+        observed.setdefault(origin, {})[lag] = (value, weight)
+    lags = sorted({lag for _, lag, _, _ in cells})
+    first, last = lags[0], lags[-1]
+
+    factors: dict[int, dict] = {}
+    for lag in range(first + 1, last + 1):
+        links = [
+            (row[lag - 1][0], row[lag][0], row[lag][1])
+            for row in observed.values()
+            if lag in row and lag - 1 in row and row[lag][1] > 0
+        ]
+        if not links:
+            continue
+        volume = sum(w * previous**alpha for previous, _, w in links)
+        f = sum(w * previous**alpha * value / previous for previous, value, w in links)
+        f /= volume
+        sigma2 = None
+        if len(links) > 1:
+            sigma2 = sum(
+                w * previous**alpha * (value / previous - f) ** 2
+                for previous, value, w in links
+            ) / (len(links) - 1)
+        factors[lag] = {
+            "f": f,
+            "sigma2": sigma2,
+            "volume": volume,
+            "n_links": len(links),
+        }
+    # Mack (1993): sigma of a lag with one link from the two lags before.
+    for lag in sorted(factors):
+        one, two = factors.get(lag - 1), factors.get(lag - 2)
+        if factors[lag]["n_links"] != 1 or one is None or two is None:
+            continue
+        if one["sigma2"] is None or two["sigma2"] is None:
+            continue
+        if two["sigma2"] == 0:
+            factors[lag]["sigma2"] = 0.0
+        else:
+            factors[lag]["sigma2"] = min(
+                one["sigma2"] ** 2 / two["sigma2"], one["sigma2"], two["sigma2"]
+            )
+
+    origins = sorted(observed)
+    latest = {origin: max(observed[origin]) for origin in origins}
+    mean = {origin: observed[origin][latest[origin]][0] for origin in origins}
+    has_mean = dict.fromkeys(origins, True)
+    has_variance = dict.fromkeys(origins, True)
+    # Covariance of the predictions of every pair of origin periods. The
+    # process errors are independent, the estimation error of a factor is
+    # shared by all origin periods that it develops.
+    covariance = {(a, b): 0.0 for a in origins for b in origins}
+    for lag in range(first + 1, last + 1):
+        active = [origin for origin in origins if latest[origin] < lag]
+        if not active:
+            continue
+        factor = factors.get(lag)
+        if factor is None:
+            for origin in active:
+                has_mean[origin] = has_variance[origin] = False
+            continue
+        f, sigma2 = factor["f"], factor["sigma2"]
+        if sigma2 is None:
+            for origin in active:
+                has_variance[origin] = False
+        else:
+            se2 = sigma2 / factor["volume"]
+            for a in active:
+                for b in active:
+                    process = sigma2 * mean[a] ** (2 - alpha) if a == b else 0.0
+                    covariance[a, b] = (
+                        covariance[a, b] * f**2 + process + se2 * mean[a] * mean[b]
+                    )
+        for origin in active:
+            mean[origin] *= f
+
+    developed = [origin for origin in origins if latest[origin] < last]
+    total_known = all(has_variance[origin] for origin in developed)
+    return {
+        "factors": factors,
+        "ultimate": {o: mean[o] if has_mean[o] else None for o in origins},
+        "variance": {o: covariance[o, o] if has_variance[o] else None for o in origins},
+        "total_variance": sum(covariance.values()) if total_known else None,
+    }

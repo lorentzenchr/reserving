@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable, Iterator, Sequence
-from numbers import Integral
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import polars as pl
+from numpy.typing import ArrayLike
 from sklearn.utils.metadata_routing import MetadataRequest
 
 from reserving._keys import Keys, calendar_position, make_keys
-from reserving._utils import aggregate, describe_rows, join, over
+from reserving._utils import (
+    aggregate,
+    check_bool,
+    describe_rows,
+    is_integer,
+    join,
+    over,
+    to_int,
+)
 from reserving._validation import (
     as_float_series,
     cast_keys,
@@ -99,14 +107,14 @@ class DiagonalSplit:
 
     def __init__(
         self,
-        n_splits=3,
+        n_splits: int = 3,
         *,
-        test_size=1,
-        origin="origin",
-        dev="dev",
-        group_by=None,
-        origin_length=1,
-    ):
+        test_size: int = 1,
+        origin: str = "origin",
+        dev: str = "dev",
+        group_by: str | Sequence[str] | None = None,
+        origin_length: int = 1,
+    ) -> None:
         self.n_splits = n_splits
         self.test_size = test_size
         self.origin = origin
@@ -121,7 +129,9 @@ class DiagonalSplit:
             f"origin_length={self.origin_length!r})"
         )
 
-    def get_n_splits(self, X=None, y=None, groups=None) -> int:
+    def get_n_splits(
+        self, X: object = None, y: object = None, groups: object = None
+    ) -> int:
         """Return the number of splits.
 
         Parameters
@@ -136,7 +146,9 @@ class DiagonalSplit:
         """
         return self.n_splits
 
-    def split(self, X, y=None, groups=None) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    def split(
+        self, X: pl.DataFrame, y: object = None, groups: object = None
+    ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
         """Generate the row indices of the training and test sets.
 
         Parameters
@@ -158,12 +170,15 @@ class DiagonalSplit:
         """
         for name in ("n_splits", "test_size"):
             value = getattr(self, name)
-            if not isinstance(value, Integral) or value < 1:
+            if not is_integer(value) or value < 1:
                 msg = f"{name} must be a positive integer, got {value!r}."
                 raise ValueError(msg)
         check_origin_length(self.origin_length)
         keys = make_keys(self.origin, self.dev, self.group_by)
         check_key_columns(X, keys)
+        if X.height == 0:
+            msg = "X has no rows."
+            raise ValueError(msg)
         # The same rules as in `fit` of the estimators. In particular, several
         # triangles without `group_by` show up as duplicate cells.
         hint = (
@@ -177,7 +192,7 @@ class DiagonalSplit:
             .with_row_index("_row")
             .with_columns(_position=calendar_position(keys, self.origin_length))
         )
-        latest = cells["_position"].max()
+        latest = to_int(cells["_position"].max())
         for split in range(self.n_splits, 0, -1):
             cut = latest - split * self.test_size
             train = cells.filter(pl.col("_position") <= cut)
@@ -240,18 +255,18 @@ class _TriangleScorer:
 
     def __init__(
         self,
-        metric,
+        metric: Callable[..., float],
         *,
-        cells,
-        scale,
-        by,
-        weighted,
-        greater_is_better,
-        origin,
-        dev,
-        group_by,
-        kwargs,
-    ):
+        cells: str,
+        scale: str,
+        by: list[str] | None,
+        weighted: bool,
+        greater_is_better: bool,
+        origin: str | None,
+        dev: str | None,
+        group_by: str | Sequence[str] | None,
+        kwargs: dict[str, Any],
+    ) -> None:
         self.metric = metric
         self.cells = cells
         self.scale = scale
@@ -281,7 +296,7 @@ class _TriangleScorer:
         request.score.add_request(param="sample_weight", alias=self.weighted)
         return request
 
-    def _resolve_keys(self, estimator) -> Keys:
+    def _resolve_keys(self, estimator: Any) -> Keys:
         """Key columns of the estimator, checked against those of the scorer."""
         fitted = _key_parameters(estimator)
         if fitted is None:
@@ -306,7 +321,13 @@ class _TriangleScorer:
         )
         raise ValueError(msg)
 
-    def __call__(self, estimator, X, y, sample_weight=None) -> float:
+    def __call__(
+        self,
+        estimator: Any,
+        X: pl.DataFrame,
+        y: ArrayLike,
+        sample_weight: ArrayLike | None = None,
+    ) -> float:
         keys = self._resolve_keys(estimator)
         check_key_columns(X, keys)
         by = None if self.by is None else list(self.by)
@@ -349,7 +370,7 @@ class _TriangleScorer:
         return float(score) if self.greater_is_better else -float(score)
 
     @staticmethod
-    def _check_weight(sample_weight, X: pl.DataFrame) -> pl.Series:
+    def _check_weight(sample_weight: ArrayLike | None, X: pl.DataFrame) -> pl.Series:
         if sample_weight is None:
             msg = (
                 "The scorer was made with weighted=True, but it received no "
@@ -368,7 +389,7 @@ class _TriangleScorer:
         return weight
 
 
-def _key_parameters(estimator) -> dict[str, Any] | None:
+def _key_parameters(estimator: Any) -> dict[str, Any] | None:
     """Parameters `origin`, `dev` and `group_by` of an estimator of this package.
 
     The estimator may be wrapped by a Pipeline, a TransformedTargetRegressor or
@@ -398,7 +419,7 @@ def _accepts_sample_weight(metric: Callable) -> bool:
     return any(p.name == "sample_weight" or p.kind is p.VAR_KEYWORD for p in parameters)
 
 
-def _with_increments(frame: pl.DataFrame, estimator, keys: Keys) -> pl.DataFrame:
+def _with_increments(frame: pl.DataFrame, estimator: Any, keys: Keys) -> pl.DataFrame:
     """Replace the actual cumulative values by increments and add predicted ones.
 
     The increment of a cell is its value minus the value of the previous lag.
@@ -471,18 +492,18 @@ def _with_increments(frame: pl.DataFrame, estimator, keys: Keys) -> pl.DataFrame
 
 
 def make_scorer(
-    metric: Callable,
+    metric: Callable[..., float],
     *,
-    cells: str = "all",
-    scale: str = "cumulative",
-    by: Sequence[str] | None = None,
+    cells: Literal["all", "latest"] = "all",
+    scale: Literal["cumulative", "incremental"] = "cumulative",
+    by: str | Sequence[str] | None = None,
     weighted: bool = False,
     greater_is_better: bool = False,
     origin: str | None = None,
     dev: str | None = None,
     group_by: str | Sequence[str] | None = None,
-    **kwargs,
-) -> Callable:
+    **kwargs: Any,
+) -> Callable[..., float]:
     """Make a scorer for predictions of cells of a triangle.
 
     The returned scorer can be passed as `scoring` to scikit-learn tools such as
@@ -551,8 +572,14 @@ def make_scorer(
 
     Notes
     -----
-    For groups of very different size, an absolute metric is dominated by the
-    largest groups. Consider a relative metric in that case.
+    Reserves are expected values. A metric should therefore be one that the
+    expected value minimises, such as the squared error or a deviance like
+    `sklearn.metrics.mean_gamma_deviance`. Absolute and percentage errors are
+    minimised by a median-like value instead, which is too low for claims.
+
+    For groups of very different size, the squared error is dominated by the
+    largest groups. Consider a relative metric in that case. The Gamma deviance
+    is one: it only depends on the ratio of prediction and actual value.
 
     The absolute error of a predicted ultimate equals the absolute error of the
     corresponding reserve, because they differ by a known value.
@@ -583,7 +610,7 @@ def make_scorer(
 
     Examples
     --------
-    >>> from sklearn.metrics import mean_absolute_error
+    >>> from sklearn.metrics import mean_squared_error
     >>> from sklearn.model_selection import GridSearchCV
     >>> import reserving as rs
     >>> from reserving.datasets import load_taylor_ashe
@@ -593,10 +620,10 @@ def make_scorer(
     ...     rs.ChainLadder(),
     ...     {"alpha": [0, 1, 2], "last_n": [None, 5]},
     ...     cv=rs.DiagonalSplit(n_splits=3),
-    ...     scoring=rs.make_scorer(mean_absolute_error),
+    ...     scoring=rs.make_scorer(mean_squared_error),
     ... ).fit(X, y)
     >>> search.best_params_
-    {'alpha': 0, 'last_n': None}
+    {'alpha': 2, 'last_n': None}
     """
     if not callable(metric):
         msg = f"metric must be callable, got {metric!r}."
@@ -609,9 +636,15 @@ def make_scorer(
         raise ValueError(msg)
     if isinstance(by, str):
         by = [by]
-    if not isinstance(weighted, bool):
-        msg = f"weighted must be True or False, got {weighted!r}."
-        raise TypeError(msg)
+    elif by is not None:
+        if not isinstance(by, (list, tuple)) or not all(
+            isinstance(name, str) for name in by
+        ):
+            msg = f"by must be a list of column names (str) or None, got {by!r}."
+            raise TypeError(msg)
+        by = list(by)
+    check_bool(weighted, "weighted")
+    check_bool(greater_is_better, "greater_is_better")
     if weighted:
         if by is not None:
             msg = (

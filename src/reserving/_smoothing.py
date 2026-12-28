@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from abc import ABC, abstractmethod
-from numbers import Integral, Real
+from typing import Literal, Protocol
 
 import numpy as np
 from scipy.signal import whittaker_henderson
 from sklearn.base import BaseEstimator
+
+from reserving._utils import is_integer, is_real
+
+
+class Smoother(Protocol):
+    """What an estimator needs from a smoother of development factors."""
+
+    def smooth(self, dev: np.ndarray, f: np.ndarray, volume: np.ndarray) -> np.ndarray:
+        """Smoothed factors, see `BaseSmoother.smooth`."""
+        ...
 
 
 class BaseSmoother(BaseEstimator, ABC):
@@ -70,7 +81,7 @@ class BaseSmoother(BaseEstimator, ABC):
         """
 
     def _check_params(self) -> None:
-        if self.start_dev is not None and not isinstance(self.start_dev, Integral):
+        if self.start_dev is not None and not is_integer(self.start_dev):
             msg = f"start_dev must be an integer or None, got {self.start_dev!r}."
             raise TypeError(msg)
 
@@ -144,7 +155,14 @@ class WhittakerHenderson(BaseSmoother):
     └─────┴──────────┴──────────┴──────────┘
     """
 
-    def __init__(self, lamb="reml", *, order=2, weights="volume", start_dev=None):
+    def __init__(
+        self,
+        lamb: float | Literal["reml"] = "reml",
+        *,
+        order: int = 2,
+        weights: Literal["volume"] | None = "volume",
+        start_dev: int | None = None,
+    ) -> None:
         self.lamb = lamb
         self.order = order
         self.weights = weights
@@ -152,19 +170,20 @@ class WhittakerHenderson(BaseSmoother):
 
     def _check_params(self) -> None:
         super()._check_params()
-        if isinstance(self.lamb, str):
-            if self.lamb != "reml":
-                msg = (
-                    f"lamb must be a non-negative number or 'reml', got {self.lamb!r}."
-                )
-                raise ValueError(msg)
-        elif not isinstance(self.lamb, Real) or not float(self.lamb) >= 0:
-            msg = f"lamb must be a non-negative number or 'reml', got {self.lamb!r}."
+        is_reml = isinstance(self.lamb, str) and self.lamb == "reml"
+        is_number = is_real(self.lamb) and 0 <= float(self.lamb) < math.inf
+        if not (is_reml or is_number):
+            msg = (
+                "lamb must be a non-negative finite number or 'reml', got "
+                f"{self.lamb!r}."
+            )
             raise ValueError(msg)
-        if not isinstance(self.order, Integral) or self.order < 1:
+        if not is_integer(self.order) or self.order < 1:
             msg = f"order must be a positive integer, got {self.order!r}."
             raise ValueError(msg)
-        if self.weights is not None and self.weights != "volume":
+        if self.weights is not None and not (
+            isinstance(self.weights, str) and self.weights == "volume"
+        ):
             msg = f"weights must be 'volume' or None, got {self.weights!r}."
             raise ValueError(msg)
 
@@ -238,7 +257,7 @@ class ExponentialDecay(BaseSmoother):
     └─────┴──────────┴───────────┘
     """
 
-    def __init__(self, *, start_dev=None):
+    def __init__(self, *, start_dev: int | None = None) -> None:
         self.start_dev = start_dev
 
     def _fit(self, dev: np.ndarray, f: np.ndarray) -> tuple[float, float]:

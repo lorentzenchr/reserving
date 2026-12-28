@@ -2,14 +2,15 @@
 
 import numpy as np
 import polars as pl
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from numpy.testing import assert_allclose
 from polars.testing import assert_frame_equal
 
-from reserving import ChainLadder, Tail
+from reserving import ChainLadder, Tail, triangle_summary
 
-from ._helpers import mack_1993, stack, to_array
+from ._helpers import mack_1993, reference_chain_ladder, stack, to_array
 
 SETTINGS = settings(max_examples=50, deadline=None)
 
@@ -141,3 +142,146 @@ def test_groups_are_independent(a, b):
             alone.predict_ultimate(total=True, return_std=True),
             abs_tol=tolerance,
         )
+
+
+# ----------------------------------------------------------------------------
+# Triangles of any valid shape
+# ----------------------------------------------------------------------------
+@st.composite
+def ragged_triangles(draw):
+    """Several triangles of different shape, with weights, in one frame.
+
+    Every triangle is valid: its origin periods end on the latest diagonal or
+    at the last development lag. Apart from that,
+
+    - there may be more origin periods than lags (trapezoid) or fewer,
+    - origin periods may start after the first lag, i.e. their early history
+      is missing,
+    - the first lag and the first origin period differ by group,
+    - claims may decrease,
+    - weights are 0 (excluded), 1 or any positive number.
+
+    Returns a frame with the columns lob, origin, dev, claims and weight.
+    """
+    ratio = st.floats(min_value=0.6, max_value=3.0)
+    # Mostly complete triangles with a weight of 1, so that many examples have
+    # all factors and standard errors. The rest tests what is refused.
+    weight = st.sampled_from([*[1.0] * 12, 0.0, 0.0, 0.25, 3.0])
+    late_start = st.sampled_from([*[False] * 9, True])
+    rows = []
+    for lob in range(draw(st.integers(min_value=1, max_value=2))):
+        n_lags = draw(st.integers(min_value=2, max_value=6))
+        n_origins = draw(st.integers(min_value=1, max_value=9))
+        first_dev = draw(st.integers(min_value=0, max_value=2))
+        first_origin = draw(st.sampled_from([0, 1, 2015]))
+        for i in range(n_origins):
+            # The youngest origin period has one cell, the next one two, ...
+            n_cells = min(n_origins - i, n_lags)
+            start = 0
+            if draw(late_start):
+                start = draw(st.integers(min_value=0, max_value=n_cells - 1))
+            value = draw(st.floats(min_value=1.0, max_value=1e4))
+            for j in range(start, n_cells):
+                if j > start:
+                    value *= draw(ratio)
+                rows.append(
+                    (f"lob {lob}", first_origin + i, first_dev + j, value, draw(weight))
+                )
+    schema = {
+        "lob": pl.String,
+        "origin": pl.Int64,
+        "dev": pl.Int64,
+        "claims": pl.Float64,
+        "weight": pl.Float64,
+    }
+    return pl.DataFrame(rows, schema=schema, orient="row")
+
+
+@settings(max_examples=300, deadline=None)
+@given(df=ragged_triangles(), alpha=st.sampled_from([0, 1, 1.5, 2]))
+def test_any_valid_triangle_against_the_reference(df, alpha):
+    """Factors, ultimates and standard errors agree with plain loops.
+
+    Where the reference lacks a factor or a sigma, the estimator refuses
+    exactly the predictions that need it.
+    """
+    X, y, weight = df.select("lob", "origin", "dev"), df["claims"], df["weight"]
+    expected = {
+        key[0]: reference_chain_ladder(group.drop("lob").rows(), alpha)
+        for key, group in df.group_by("lob")
+    }
+    summary = triangle_summary(df, group_by="lob", value="claims", weight="weight")
+    cl = ChainLadder(group_by="lob", alpha=alpha)
+    without_factor = sorted(k for k, ref in expected.items() if not ref["factors"])
+    assert summary.filter(n_links=0)["lob"].to_list() == without_factor
+    if without_factor:
+        with pytest.raises(ValueError, match="No development factor can be estimated"):
+            cl.fit(X, y, sample_weight=weight)
+        return
+    cl.fit(X, y, sample_weight=weight)
+
+    # Factors
+    estimated = cl.factors_.filter(pl.col("f").is_not_null())
+    for lob, reference in expected.items():
+        rows = estimated.filter(lob=lob)
+        factors = reference["factors"]
+        assert rows["dev"].to_list() == sorted(factors)
+        for name in ("f", "volume", "n_links"):
+            assert_allclose(rows[name], [factors[lag][name] for lag in rows["dev"]])
+        sigma2 = [factors[lag]["sigma2"] for lag in rows["dev"]]
+        assert rows["sigma"].is_null().to_list() == [s is None for s in sigma2]
+        known = rows.filter(pl.col("sigma").is_not_null())
+        scale = max(rows["f"].max(), 1.0) ** 2 * rows["volume"].max()
+        assert_allclose(
+            known["sigma"] ** 2,
+            [s for s in sigma2 if s is not None],
+            rtol=1e-6,
+            atol=1e-12 * scale,
+        )
+
+    # Ultimates: one cell per origin period at the last lag of its group.
+    last = df.group_by("lob").agg(pl.col("dev").max())
+    cells = cl.latest_.select("lob", "origin").join(last, on="lob")
+    cells = cells.with_columns(
+        ultimate=pl.Series(
+            [expected[lob]["ultimate"][origin] for lob, origin, _ in cells.rows()],
+            dtype=pl.Float64,
+        ),
+        variance=pl.Series(
+            [expected[lob]["variance"][origin] for lob, origin, _ in cells.rows()],
+            dtype=pl.Float64,
+        ),
+    ).sort("lob", "origin")
+    complete = cells["ultimate"].is_not_null().all()
+    n_missing = dict(summary.select("lob", "n_missing_factors").rows())
+    assert complete == (sum(n_missing.values()) == 0)
+    if complete:
+        assert_allclose(cl.predict_ultimate()["ultimate"], cells["ultimate"], rtol=1e-9)
+    else:
+        with pytest.raises(ValueError, match="needs a development factor"):
+            cl.predict_ultimate()
+    # `predict` works for every cell that does not need a missing factor.
+    predictable = cells.filter(pl.col("ultimate").is_not_null())
+    assert_allclose(cl.predict(predictable), predictable["ultimate"], rtol=1e-9)
+    for row in cells.filter(pl.col("ultimate").is_null()).head(2).iter_slices(1):
+        with pytest.raises(ValueError, match="needs a development factor"):
+            cl.predict(row)
+
+    # Standard errors
+    with_variance = cells.filter(pl.col("variance").is_not_null())
+    scale = df["claims"].max() * max(estimated["f"].max(), 1.0) ** 6
+    tolerance = {"rtol": 1e-6, "atol": 1e-9 * scale}
+    assert_allclose(
+        cl.predict(with_variance, return_std=True)[1],
+        with_variance["variance"].sqrt(),
+        **tolerance,
+    )
+    if with_variance.height == cells.height:
+        result = cl.predict_ultimate(return_std=True)
+        assert_allclose(result["std"], cells["variance"].sqrt(), **tolerance)
+        totals = cl.predict_ultimate(total=True, return_std=True)
+        total_variance = [expected[lob]["total_variance"] for lob in totals["lob"]]
+        assert_allclose(totals["std"], np.sqrt(total_variance), **tolerance)
+    else:
+        with pytest.raises(ValueError, match="needs"):
+            cl.predict_ultimate(return_std=True)

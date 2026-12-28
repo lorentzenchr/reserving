@@ -20,13 +20,21 @@ RESERVED_NAMES = frozenset(
         "f",
         "f_raw",
         "f_smooth",
+        "first_dev",
         "increment",
         "incremental",
         "last_dev",
         "latest",
         "latest_dev",
         "link_ratio",
+        "n_cells",
+        "n_duplicates",
+        "n_gaps",
         "n_links",
+        "n_missing_factors",
+        "n_not_positive",
+        "n_origins",
+        "n_short_origins",
         "observed",
         "previous",
         "rate",
@@ -100,11 +108,17 @@ def make_keys(origin: str, dev: str, group_by: str | Sequence[str] | None) -> Ke
         groups: tuple[str, ...] = ()
     elif isinstance(group_by, str):
         groups = (group_by,)
-    else:
+    elif isinstance(group_by, (list, tuple)) and all(
+        isinstance(g, str) for g in group_by
+    ):
         groups = tuple(group_by)
-        if not all(isinstance(g, str) for g in groups):
-            msg = f"group_by must be column names (str), got {group_by!r}."
-            raise TypeError(msg)
+    else:
+        # In particular no iterator: it would be empty at its second use.
+        msg = (
+            "group_by must be a column name (str), a list of column names or "
+            f"None, got {group_by!r}."
+        )
+        raise TypeError(msg)
 
     names = [*groups, origin, dev]
     if len(set(names)) != len(names):

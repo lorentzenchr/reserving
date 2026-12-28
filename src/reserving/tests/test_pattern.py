@@ -37,10 +37,18 @@ def test_override_replaces_single_factors(taylor_ashe):
         *["estimated"] * 6,
         "override",
     ]
-    # The estimate stays visible, and so do sigma and the standard error.
-    for column in ("n_links", "volume", "f_raw", "sigma", "se"):
+    # The estimate stays visible.
+    for column in ("n_links", "volume", "f_raw"):
         assert cl.factors_[column].equals(reference.factors_[column])
     assert_frame_equal(cl.links_, reference.links_)
+    # sigma and the standard error describe the estimated factor, not the one
+    # that replaces it.
+    is_override = pl.col("source") == "override"
+    for column in ("sigma", "se"):
+        assert cl.factors_.filter(is_override)[column].null_count() == 2
+        assert cl.factors_.filter(~is_override)[column].equals(
+            reference.factors_.filter(~pl.col("dev").is_in([3, 10]))[column]
+        )
 
     # Prediction uses the final factors.
     ultimate = cl.predict_ultimate()
@@ -52,28 +60,44 @@ def test_override_replaces_single_factors(taylor_ashe):
 
 
 def test_override_of_sigma_and_se(taylor_ashe):
-    reference = ChainLadder().fit(*taylor_ashe)
     overrides = pl.DataFrame(
         {
-            "dev": [9, 10],
-            "f": [1.05, 1.02],
-            "sigma": [None, 50.0],
-            "se": [0.02, None],
+            "dev": [8, 9, 10],
+            "f": [1.06, 1.05, 1.02],
+            "sigma": [None, 40.0, 50.0],
+            "se": [0.02, None, 0.01],
         }
     )
     cl = ChainLadder(factors=overrides).fit(*taylor_ashe)
-    last = cl.factors_.tail(2)
-    expected = reference.factors_.tail(2)
-    assert last["f"].to_list() == [1.05, 1.02]
-    # Null keeps the estimated value.
-    assert last["sigma"].to_list() == [expected["sigma"][0], 50.0]
-    assert last["se"].to_list() == [0.02, expected["se"][1]]
+    last = cl.factors_.tail(3)
+    assert last["f"].to_list() == [1.06, 1.05, 1.02]
+    # A missing value is not filled with the one of the estimated factor.
+    assert last["sigma"].to_list() == [None, 40.0, 50.0]
+    assert last["se"].to_list() == [0.02, None, 0.01]
     # Origin 2 only needs the last factor: C * sqrt(sigma^2 / C + se^2).
-    row = cl.predict_ultimate(return_std=True).filter(origin=2)
-    latest = row["latest"].item()
+    origin_2 = pl.DataFrame({"origin": [2], "dev": [10]})
+    latest = cl.latest_.filter(origin=2)["latest"].item()
     assert_allclose(
-        row["std"], latest * np.sqrt(50.0**2 / latest + expected["se"][1] ** 2)
+        cl.predict(origin_2, return_std=True)[1],
+        latest * np.sqrt(50.0**2 / latest + 0.01**2),
     )
+    # The others need a sigma or a standard error that was not given.
+    with pytest.raises(ValueError, match="needs 'sigma' and 'se'") as excinfo:
+        cl.predict_ultimate(return_std=True)
+    assert "{'dev': 8}" in str(excinfo.value)
+    assert cl.predict_ultimate().height == 10
+
+
+def test_override_keeps_the_uncertainty_if_it_is_restated(taylor_ashe):
+    """The recipe for a factor by judgement with the estimated uncertainty."""
+    reference = ChainLadder().fit(*taylor_ashe)
+    selected = reference.factors_.with_columns(
+        f=pl.when(pl.col("dev") == 9).then(1.06).otherwise("f")
+    )
+    cl = ChainLadder(factors=selected).fit(*taylor_ashe)
+    for column in ("sigma", "se"):
+        assert cl.factors_[column].equals(reference.factors_[column])
+    assert cl.predict_ultimate(return_std=True)["std"].is_not_null().all()
 
 
 def test_override_with_own_factors_changes_nothing(two_lobs):
@@ -133,6 +157,43 @@ def test_override_extends_the_development(taylor_ashe):
     both = ChainLadder(factors=overrides, tail=1.01).fit(*taylor_ashe)
     assert both.factors_["dev"].to_list() == list(range(2, 13))
     assert both.factors_["source"].to_list()[-2:] == ["override", "tail"]
+
+
+def test_override_must_extend_the_development_without_gap(taylor_ashe, two_lobs):
+    """A lag far beyond the data, e.g. a typing error, is refused."""
+    for lags in ([12], [11, 13], [1_000_000_000]):
+        overrides = pl.DataFrame({"dev": lags, "f": [1.01] * len(lags)})
+        with pytest.raises(ValueError, match="not without a gap") as excinfo:
+            ChainLadder(factors=overrides).fit(*taylor_ashe)
+        expected = 12 if lags == [11, 13] else 11
+        assert f"'expected_dev': {expected}" in str(excinfo.value)
+    # The end of development is the one of each group: mortgage ends at lag 9.
+    overrides = pl.DataFrame({"dev": [11], "f": [1.01]})
+    with pytest.raises(ValueError, match="not without a gap") as excinfo:
+        ChainLadder(group_by="lob", factors=overrides).fit(*two_lobs)
+    assert "{'lob': 'mortgage', 'last_dev': 9, 'expected_dev': 10, 'dev': 11}" in str(
+        excinfo.value
+    )
+    overrides = pl.DataFrame({"lob": ["motor"], "dev": [11], "f": [1.01]})
+    cl = ChainLadder(group_by="lob", factors=overrides).fit(*two_lobs)
+    assert cl.factors_.filter(lob="motor")["dev"].max() == 11
+
+
+def test_tail_of_a_borrowed_pattern_is_not_applied_twice(taylor_ashe):
+    pattern = ChainLadder(tail=1.05).fit(*taylor_ashe).factors_
+    assert pattern.filter(source="tail").height == 1
+    # Without a tail of its own, the borrowed one is used.
+    cl = ChainLadder(factors=pattern).fit(*taylor_ashe)
+    assert cl.factors_.filter(dev=11)["f"].item() == 1.05
+    with pytest.raises(ValueError, match="factors already contains a tail factor"):
+        ChainLadder(factors=pattern, tail=1.05).fit(*taylor_ashe)
+    # The message says how to resolve it.
+    without_tail = pattern.filter(pl.col("source") != "tail")
+    cl = ChainLadder(factors=without_tail, tail=1.02).fit(*taylor_ashe)
+    assert cl.factors_.tail(1).select("dev", "f", "source").row(0) == (11, 1.02, "tail")
+    # A column `source` of another kind does not matter.
+    other = pl.DataFrame({"dev": [10], "f": [1.02], "source": [3]})
+    assert ChainLadder(factors=other, tail=1.02).fit(*taylor_ashe).factors_.height == 10
 
 
 def test_override_per_group(two_lobs):
@@ -313,10 +374,16 @@ def test_tail_from_curve_failure_names_the_group(two_lobs):
     [
         (Tail(-1.0), ValueError, "tail factor must be positive"),
         (Tail(float("nan")), ValueError, "tail factor must be positive"),
-        (Tail("1.05"), TypeError, "positive number or a curve"),
+        (Tail("1.05"), TypeError, "positive number or a curve"),  # type: ignore[arg-type]
         (Tail(WhittakerHenderson()), TypeError, "positive number or a curve"),
-        (Tail(1.05, se=-0.1), ValueError, "se must be a non-negative number or None"),
-        (Tail(1.05, sigma="a"), ValueError, "sigma must be a non-negative number"),
+        (Tail(float("inf")), ValueError, "tail factor must be positive and finite"),
+        (Tail(True), TypeError, "positive number or a curve"),
+        # The class instead of an instance.
+        (Tail(ExponentialDecay), TypeError, "positive number or a curve"),  # type: ignore[arg-type]
+        (Tail(1.05, se=-0.1), ValueError, "se must be a non-negative finite number"),
+        (Tail(1.05, se=float("inf")), ValueError, "se must be a non-negative finite"),
+        (Tail(1.05, se=True), ValueError, "se must be a non-negative finite number"),
+        (Tail(1.05, sigma="a"), ValueError, "sigma must be a non-negative finite"),  # type: ignore[arg-type]
     ],
 )
 def test_invalid_tail(taylor_ashe, tail, error, match):

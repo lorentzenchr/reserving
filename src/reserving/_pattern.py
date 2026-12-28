@@ -9,18 +9,28 @@ columns of `ChainLadder.factors_`.
 from __future__ import annotations
 
 import warnings
-from numbers import Real
 
 import numpy as np
 import polars as pl
 
 from reserving._keys import Keys
-from reserving._tail import Tail
-from reserving._utils import aggregate, describe_rows, group_slices, join
+from reserving._smoothing import Smoother
+from reserving._tail import Curve, Tail
+from reserving._utils import (
+    aggregate,
+    describe_rows,
+    group_slices,
+    is_real,
+    join,
+    over,
+    to_int,
+)
 from reserving._validation import cast_keys
 
 
-def apply_smoother(factors: pl.DataFrame, smoother, keys: Keys) -> pl.DataFrame:
+def apply_smoother(
+    factors: pl.DataFrame, smoother: Smoother, keys: Keys
+) -> pl.DataFrame:
     """Smooth the estimated factors of every group separately."""
     factors = factors.sort(keys.lag)
     dev = factors[keys.dev].to_numpy()
@@ -78,6 +88,16 @@ def apply_overrides(
         Names of the key columns.
     cells : polars.DataFrame
         The training cells. They define the groups.
+
+    Notes
+    -----
+    An overridden factor takes `sigma` and `se` from the overrides as well, and
+    has none if they are not given. The estimated values describe the estimated
+    factor, not the one that replaces it.
+
+    Lags beyond the last observed lag extend the development. They have to
+    continue it without a gap: a lag far away, e.g. by a typing error, would
+    otherwise define a huge and mostly empty development.
     """
     missing = [c for c in (keys.dev, "f") if c not in overrides.columns]
     if missing:
@@ -138,20 +158,76 @@ def apply_overrides(
         # Overrides without (some) group columns apply to all groups.
         groups = cells.select(keys.groups).unique()
         overrides = join(groups, overrides, on=on_groups, how="inner")
-    return (
+    is_override = pl.col("_f").is_not_null()
+    result = (
         factors.join(overrides, on=keys.lag, how="full", coalesce=True)
         .with_columns(
             n_links=pl.col("n_links").fill_null(0),
             f=pl.coalesce("_f", "f"),
-            sigma=pl.coalesce("_sigma", "sigma"),
-            se=pl.coalesce("_se", "se"),
-            source=pl.when(pl.col("_f").is_not_null())
-            .then(pl.lit("override"))
-            .otherwise("source"),
+            sigma=pl.when(is_override).then("_sigma").otherwise("sigma"),
+            se=pl.when(is_override).then("_se").otherwise("se"),
+            source=pl.when(is_override).then(pl.lit("override")).otherwise("source"),
         )
         .select(factors.columns)
         .sort(keys.lag)
     )
+    _check_extension(result, keys, cells)
+    return result
+
+
+def _check_extension(factors: pl.DataFrame, keys: Keys, cells: pl.DataFrame) -> None:
+    """Raise if factors beyond the last observed lag leave a gap."""
+    ends = aggregate(cells, keys.groups, pl.col(keys.dev).max().alias("_end"))
+    beyond = (
+        join(factors.filter(pl.col("f").is_not_null()), ends, on=keys.groups)
+        .with_columns(pl.col(keys.dev).cast(pl.Int64), pl.col("_end").cast(pl.Int64))
+        .filter(pl.col(keys.dev) > pl.col("_end"))
+        .sort(keys.lag)
+        # The n-th lag beyond the end must be the lag end + n.
+        .with_columns(
+            _expected=pl.col("_end") + 1 + over(pl.int_range(pl.len()), keys.groups)
+        )
+        .filter(pl.col(keys.dev) != pl.col("_expected"))
+    )
+    if beyond.height == 0:
+        return
+    first = aggregate(
+        beyond,
+        keys.groups,
+        pl.col("_end").first().alias("last_dev"),
+        pl.col("_expected").first().alias("expected_dev"),
+        pl.col(keys.dev).first(),
+    )
+    msg = (
+        "factors extends the development beyond the last observed lag "
+        "('last_dev'), but not without a gap: there is no factor for the lag "
+        f"'expected_dev' before the lag {keys.dev!r}:{describe_rows(first)}"
+    )
+    raise ValueError(msg)
+
+
+def check_no_second_tail(overrides: pl.DataFrame) -> None:
+    """Raise if `overrides` already holds a tail factor and a tail is given too.
+
+    The `factors_` of an estimator with a tail contains the tail as one more
+    lag. Passed on as `factors` together with `tail`, both would be applied.
+    """
+    if "source" not in overrides.columns or "f" not in overrides.columns:
+        return
+    try:
+        tails = overrides.filter(
+            (pl.col("source") == "tail") & pl.col("f").is_not_null()
+        )
+    except pl.exceptions.PolarsError:  # a column `source` of another kind
+        return
+    if tails.height > 0:
+        msg = (
+            "factors already contains a tail factor, i.e. rows with source = "
+            "'tail', and the parameter tail is set as well. Both would be "
+            "applied. Either remove these rows, e.g. with "
+            "factors.filter(pl.col('source') != 'tail'), or set tail=None."
+        )
+        raise ValueError(msg)
 
 
 def append_tail(
@@ -172,19 +248,27 @@ def append_tail(
             _end=pl.max_horizontal("_end", "_factor_end")
         )
 
-    if isinstance(tail.factor, Real):
-        ends = ends.with_columns(f=pl.lit(float(tail.factor)))
+    if is_real(tail.factor):
+        ends = ends.with_columns(f=pl.lit(float(tail.factor)))  # type: ignore[arg-type]
     else:
-        ends = _estimate_tail(ends, with_factor, tail, keys)
+        curve: Curve = tail.factor  # type: ignore[assignment]
+        ends = _estimate_tail(ends, with_factor, curve, keys)
 
-    def float_or_null(value) -> pl.Expr:
+    def float_or_null(value: float | None) -> pl.Expr:
         return pl.lit(None if value is None else float(value), dtype=pl.Float64)
 
+    dev_dtype = factors.schema[keys.dev]
+    tail_dev = pl.col("_end").cast(pl.Int64) + 1
+    if ends.select(tail_dev.cast(dev_dtype, strict=False).is_null().any()).item():
+        msg = (
+            f"The tail factor needs the development lag {to_int(ends['_end'].max()) + 1}, "
+            f"which does not fit into the type {dev_dtype} of column {keys.dev!r}. "
+            "Please convert the column to a larger integer type."
+        )
+        raise ValueError(msg)
     rows = ends.select(
         *keys.groups,
-        (pl.col("_end").cast(pl.Int64) + 1)
-        .cast(factors.schema[keys.dev])
-        .alias(keys.dev),
+        tail_dev.cast(dev_dtype).alias(keys.dev),
         n_links=pl.lit(0, dtype=pl.Int64),
         volume=float_or_null(None),
         f_raw=float_or_null(None),
@@ -198,7 +282,7 @@ def append_tail(
 
 
 def _estimate_tail(
-    ends: pl.DataFrame, factors: pl.DataFrame, tail: Tail, keys: Keys
+    ends: pl.DataFrame, factors: pl.DataFrame, curve: Curve, keys: Keys
 ) -> pl.DataFrame:
     """Add the column `f` with the tail factor estimated by a curve per group."""
     factors = factors.sort(keys.lag)
@@ -207,7 +291,7 @@ def _estimate_tail(
     estimates = []
     for group, rows in group_slices(factors, keys.groups):
         try:
-            value = tail.factor.tail_factor(dev[rows], f[rows])
+            value = curve.tail_factor(dev[rows], f[rows])
         except ValueError as exc:
             where = f" for group {group}" if group else ""
             msg = f"Estimating the tail factor failed{where}: {exc}"

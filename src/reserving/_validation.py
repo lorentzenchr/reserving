@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from numbers import Integral
 
 import numpy as np
 import polars as pl
+from numpy.typing import ArrayLike
 
 from reserving._keys import Keys, calendar_position, make_keys
-from reserving._utils import describe_rows, over
+from reserving._utils import aggregate, describe_rows, is_integer, join, over
 
 
 def check_key_columns(df: pl.DataFrame, keys: Keys, *, name: str = "X") -> None:
@@ -22,11 +22,18 @@ def check_key_columns(df: pl.DataFrame, keys: Keys, *, name: str = "X") -> None:
         msg = f"{name} is missing the columns {missing}. It has {df.columns}."
         raise ValueError(msg)
     for column in (keys.origin, keys.dev):
-        if not df.schema[column].is_integer():
+        dtype = df.schema[column]
+        if not dtype.is_integer():
             msg = (
                 f"Column {column!r} of {name} must have an integer dtype, got "
-                f"{df.schema[column]}. Dates and other types have to be converted "
-                "to integer indices first."
+                f"{dtype}. Dates and other types have to be converted to integer "
+                "indices first."
+            )
+            raise TypeError(msg)
+        if dtype in (pl.Int128, pl.UInt128):
+            msg = (
+                f"Column {column!r} of {name} must have an integer dtype of at "
+                f"most 64 bits, got {dtype}."
             )
             raise TypeError(msg)
     nulls = df.select(keys.cell).null_count().row(0)
@@ -34,6 +41,7 @@ def check_key_columns(df: pl.DataFrame, keys: Keys, *, name: str = "X") -> None:
     if with_nulls:
         msg = f"The key columns {with_nulls} of {name} contain null values."
         raise ValueError(msg)
+    check_key_range(df, keys, origin_length=1, name=name)
 
 
 def check_cells(
@@ -45,7 +53,7 @@ def check_cells(
     period must be consecutive integers. `duplicate_hint` is appended to the
     error message for duplicate cells.
     """
-    duplicates = df.select(keys.cell).filter(pl.struct(keys.cell).is_duplicated())
+    duplicates = _duplicates(df, keys)
     if duplicates.height > 0:
         msg = (
             f"{name} contains duplicate cells, i.e. several rows with the same "
@@ -53,7 +61,27 @@ def check_cells(
             f"{duplicate_hint}"
         )
         raise ValueError(msg)
-    gaps = (
+    gaps = _gaps(df, keys)
+    if gaps.height > 0:
+        msg = (
+            f"The development lags in column {keys.dev!r} of {name} must be "
+            "consecutive integers within each origin period. Gaps before the "
+            f"following cells ('previous' is the lag before):{describe_rows(gaps)}"
+        )
+        raise ValueError(msg)
+
+
+def _duplicates(df: pl.DataFrame, keys: Keys) -> pl.DataFrame:
+    """Key columns of the rows whose cell appears in several rows."""
+    return df.select(keys.cell).filter(pl.struct(keys.cell).is_duplicated())
+
+
+def _gaps(df: pl.DataFrame, keys: Keys) -> pl.DataFrame:
+    """Cells that do not follow the previous lag of their origin period.
+
+    The column `previous` holds the lag before.
+    """
+    return (
         df.select(keys.cell)
         .sort(keys.cell)
         .with_columns(
@@ -64,45 +92,17 @@ def check_cells(
             pl.col(keys.dev).cast(pl.Int64) != pl.col("previous").cast(pl.Int64) + 1
         )
     )
-    if gaps.height > 0:
-        msg = (
-            f"The development lags in column {keys.dev!r} of {name} must be "
-            "consecutive integers within each origin period. Gaps before the "
-            f"following cells ('previous' is the lag before):{describe_rows(gaps)}"
-        )
-        raise ValueError(msg)
 
 
-def check_origin_length(origin_length: object) -> None:
-    """Raise if `origin_length` is not a positive integer."""
-    if (
-        isinstance(origin_length, bool)
-        or not isinstance(origin_length, Integral)
-        or origin_length < 1
-    ):
-        msg = f"origin_length must be a positive integer, got {origin_length!r}."
-        raise ValueError(msg)
+def _short_origins(df: pl.DataFrame, keys: Keys, *, origin_length: int) -> pl.DataFrame:
+    """Origin periods that end before the latest diagonal of their group.
 
-
-def check_diagonals(
-    df: pl.DataFrame, keys: Keys, *, origin_length: int, name: str = "X"
-) -> None:
-    """Check that the origin periods of every group end on the same diagonal.
-
-    A triangle is the state of the claims at one valuation date. The latest
-    cell of every origin period therefore lies on the latest diagonal of its
-    group. The only exception are origin periods that have reached the last
-    development lag of their group and are not followed any longer.
-
-    An origin period that ends earlier would be projected as if it were
-    younger than it is. The check cannot see a missing latest cell of an origin
-    period that is at the last development lag: such an origin period looks the
-    same as one that is not followed any longer. Typical causes are rows that are missing for periods
-    without claims, and origin periods that are not coded as a consecutive
-    index, e.g. the quarter 20244 followed by 20251.
+    Origin periods at the last development lag of their group do not count.
+    The columns `last_dev` and `expected_dev` hold the lag where the origin
+    period ends and where it should end.
     """
     position = calendar_position(keys, origin_length)
-    ends = (
+    return (
         df.select(*keys.cell, _position=position)
         .group_by(keys.series)
         .agg(
@@ -126,6 +126,58 @@ def check_diagonals(
         )
         .sort(keys.series)
     )
+
+
+def check_origin_length(origin_length: object) -> None:
+    """Raise if `origin_length` is not a positive integer."""
+    if not is_integer(origin_length) or origin_length < 1:  # type: ignore[operator]
+        msg = f"origin_length must be a positive integer, got {origin_length!r}."
+        raise ValueError(msg)
+
+
+def check_key_range(
+    df: pl.DataFrame, keys: Keys, *, origin_length: int, name: str = "X"
+) -> None:
+    """Raise if origin periods or lags are too large for the calendar position.
+
+    The calendar position origin * origin_length + dev is computed with 64-bit
+    integers. Beyond that range it would wrap around silently.
+    """
+    if df.height == 0:
+        return
+    largest = {
+        column: max(abs(int(df[column].min())), abs(int(df[column].max())))  # type: ignore[arg-type]
+        for column in (keys.origin, keys.dev)
+    }
+    if largest[keys.origin] * origin_length + largest[keys.dev] >= 2**62:
+        msg = (
+            f"The values in the columns {keys.origin!r} and {keys.dev!r} of "
+            f"{name} are too large. Origin periods and development lags are "
+            "indices such as 2024 or 12, and the origin period times "
+            "origin_length plus the lag has to stay below 2^62."
+        )
+        raise ValueError(msg)
+
+
+def check_diagonals(
+    df: pl.DataFrame, keys: Keys, *, origin_length: int, name: str = "X"
+) -> None:
+    """Check that the origin periods of every group end on the same diagonal.
+
+    A triangle is the state of the claims at one valuation date. The latest
+    cell of every origin period therefore lies on the latest diagonal of its
+    group. The only exception are origin periods that have reached the last
+    development lag of their group and are not followed any longer.
+
+    An origin period that ends earlier would be projected as if it were
+    younger than it is. The check cannot see a missing latest cell of an origin
+    period that is at the last development lag: such an origin period looks the
+    same as one that is not followed any longer. Typical causes are rows that
+    are missing for periods without claims, and origin periods that are not
+    coded as a consecutive index, e.g. the quarter 20244 followed by 20251.
+    """
+    check_key_range(df, keys, origin_length=origin_length, name=name)
+    ends = _short_origins(df, keys, origin_length=origin_length)
     if ends.height == 0:
         return
     msg = (
@@ -195,16 +247,17 @@ def cast_keys(
         raise ValueError(msg) from exc
 
 
-def as_float_series(values, *, name: str, length: int) -> pl.Series:
+def as_float_series(values: ArrayLike, *, name: str, length: int) -> pl.Series:
     """Convert a 1d array-like to a finite Float64 polars Series."""
     try:
-        if isinstance(values, pl.Series):
-            series = values.rename(name)
-        else:
-            series = pl.Series(name, np.asarray(values))
+        array = values if isinstance(values, pl.Series) else np.asarray(values)
+        series = pl.Series(name, array)
     except Exception as exc:
         msg = f"{name} could not be converted to a one-dimensional array."
         raise TypeError(msg) from exc
+    if isinstance(array, np.ndarray) and array.ndim != 1:
+        msg = f"{name} must be one-dimensional, got an array of shape {array.shape}."
+        raise ValueError(msg)
     if not (series.dtype.is_numeric() or series.dtype == pl.Boolean):
         msg = f"{name} must be numeric, got dtype {series.dtype}."
         raise TypeError(msg)
@@ -289,3 +342,189 @@ def validate_triangle(
             msg = f"df is missing the column {value!r}. It has {df.columns}."
             raise ValueError(msg)
         as_float_series(df[value], name=value, length=df.height)
+
+
+def triangle_summary(
+    df: pl.DataFrame,
+    *,
+    origin: str = "origin",
+    dev: str = "dev",
+    group_by: str | Sequence[str] | None = None,
+    origin_length: int = 1,
+    value: str | None = None,
+    weight: str | None = None,
+) -> pl.DataFrame:
+    """Summarise every triangle of a long frame, including what is wrong with it.
+
+    With many triangles in one frame, a single one that cannot be fitted stops
+    `fit` for all of them. This function returns one row per triangle with the
+    numbers that decide whether it can be fitted and projected, so that such
+    triangles can be found and treated beforehand. It does not raise for the
+    problems that it counts.
+
+    Parameters
+    ----------
+    df : polars.DataFrame
+        Triangles in long format with one row per cell.
+    origin : str, default="origin"
+        Column with the origin period, e.g. the accident year, as integer.
+    dev : str, default="dev"
+        Column with the development lag as integer.
+    group_by : str, list of str or None, default=None
+        Columns that identify independent triangles, e.g. the line of business.
+    origin_length : int, default=1
+        Number of development periods per origin period.
+    value : str or None, default=None
+        Column with the cumulative claims. It adds the column `n_not_positive`.
+    weight : str or None, default=None
+        Column with the weights that will be passed as `sample_weight`. A link
+        with a weight of 0 is excluded and does not count as a link.
+
+    Returns
+    -------
+    polars.DataFrame
+        One row per group, sorted by the group columns, with the columns
+
+        - the group columns,
+        - `n_origins`: number of origin periods,
+        - `n_cells`: number of rows,
+        - `first_dev`, `last_dev`: first and last development lag,
+        - `n_duplicates`: number of rows whose cell appears in several rows,
+        - `n_gaps`: number of gaps in the development lags of origin periods,
+        - `n_short_origins`: number of origin periods that end before the
+          latest diagonal without having reached the last development lag,
+        - `n_links`: number of links, i.e. of cells with a previous cell and a
+          positive weight,
+        - `n_missing_factors`: number of development lags that the projection
+          of an origin period needs, but that no link leads to,
+        - `n_not_positive`: number of links that start from a value that is not
+          positive. Only if `value` is given.
+
+    Raises
+    ------
+    TypeError
+        If a column has the wrong type.
+    ValueError
+        If a column is missing or contains null, or `value` or `weight` contain
+        values that are not finite, or `weight` is negative.
+
+    See Also
+    --------
+    validate_triangle : Raise at the first violated rule.
+
+    Notes
+    -----
+    How [`ChainLadder`][reserving.ChainLadder] reacts to a group with a count
+    that is not zero:
+
+    - `n_duplicates`, `n_gaps`, `n_short_origins`: `fit` raises, as does
+      [`validate_triangle`][reserving.validate_triangle]. With duplicates, the
+      other counts of the group are not reliable.
+    - `n_links` of 0: `fit` raises, because no development factor can be
+      estimated. This is the case for a triangle with a single diagonal.
+    - `n_missing_factors`: `fit` works, but the `predict` methods raise for
+      the cells that need these factors, unless they are supplied with the
+      parameter `factors`.
+    - `n_not_positive`: `fit` raises.
+
+    The parameter `last_n` of the estimator excludes further links. The
+    summary does not know it.
+
+    Examples
+    --------
+    >>> import polars as pl
+    >>> import reserving as rs
+    >>> df = pl.DataFrame(
+    ...     {
+    ...         "lob": ["a", "a", "a", "b"],
+    ...         "origin": [1, 1, 2, 1],
+    ...         "dev": [1, 2, 1, 1],
+    ...     }
+    ... )
+    >>> summary = rs.triangle_summary(df, group_by="lob")
+    >>> summary.select("lob", "n_origins", "n_cells", "n_links")
+    shape: (2, 4)
+    ┌─────┬───────────┬─────────┬─────────┐
+    │ lob ┆ n_origins ┆ n_cells ┆ n_links │
+    │ --- ┆ ---       ┆ ---     ┆ ---     │
+    │ str ┆ u32       ┆ u32     ┆ u32     │
+    ╞═════╪═══════════╪═════════╪═════════╡
+    │ a   ┆ 2         ┆ 3       ┆ 1       │
+    │ b   ┆ 1         ┆ 1       ┆ 0       │
+    └─────┴───────────┴─────────┴─────────┘
+
+    Group "b" has no link, so no factor can be estimated for it.
+    """
+    keys = make_keys(origin, dev, group_by)
+    check_origin_length(origin_length)
+    check_key_columns(df, keys, name="df")
+    check_key_range(df, keys, origin_length=origin_length, name="df")
+    cells = df.select(keys.cell)
+    for name, column in (("_value", value), ("_weight", weight)):
+        if column is None:
+            continue
+        if column not in df.columns:
+            msg = f"df is missing the column {column!r}. It has {df.columns}."
+            raise ValueError(msg)
+        series = as_float_series(df[column], name=column, length=df.height)
+        cells = cells.with_columns(series.alias(name))
+    if weight is None:
+        cells = cells.with_columns(_weight=pl.lit(1.0))
+    elif (cells["_weight"] < 0).any():
+        msg = f"Column {weight!r} must not be negative."
+        raise ValueError(msg)
+
+    def count(frame: pl.DataFrame, name: str) -> pl.DataFrame:
+        return aggregate(frame, keys.groups, pl.len().alias(name))
+
+    # A link leads from the previous lag of the same origin period into a cell.
+    as_int = pl.col(keys.dev).cast(pl.Int64)
+    is_link = (as_int.shift(1).over(keys.series) == as_int - 1) & (
+        pl.col("_weight") > 0
+    )
+    cells = cells.sort(keys.cell).with_columns(_is_link=is_link.fill_null(value=False))
+    # Lags that the projection of the youngest origin period passes through.
+    latest = cells.group_by(keys.series).agg(_latest=as_int.max())
+    needed = aggregate(latest, keys.groups, pl.col("_latest").min())
+    linked = cells.filter("_is_link").select(*keys.groups, _lag=as_int).unique()
+    linked = join(linked, needed, on=keys.groups).filter(
+        pl.col("_lag") > pl.col("_latest")
+    )
+
+    aggregations = [
+        pl.col(keys.origin).n_unique().alias("n_origins"),
+        pl.len().alias("n_cells"),
+        pl.col(keys.dev).min().alias("first_dev"),
+        pl.col(keys.dev).max().alias("last_dev"),
+        pl.col("_is_link").sum().alias("n_links"),
+    ]
+    if value is not None:
+        previous = pl.col("_value").shift(1).over(keys.series)
+        cells = cells.with_columns(_not_positive=pl.col("_is_link") & (previous <= 0))
+        aggregations.append(pl.col("_not_positive").sum().alias("n_not_positive"))
+    summary = aggregate(cells, keys.groups, *aggregations)
+    counts = {
+        "n_duplicates": count(_duplicates(df, keys), "n_duplicates"),
+        "n_gaps": count(_gaps(df, keys), "n_gaps"),
+        "n_short_origins": count(
+            _short_origins(df, keys, origin_length=origin_length), "n_short_origins"
+        ),
+        "_n_linked": count(linked, "_n_linked"),
+        "_latest": needed,
+    }
+    for frame in counts.values():
+        summary = join(summary, frame, on=keys.groups)
+    n_needed = pl.col("last_dev").cast(pl.Int64) - pl.col("_latest")
+    summary = summary.with_columns(
+        pl.col("n_duplicates", "n_gaps", "n_short_origins", "_n_linked").fill_null(0)
+    ).with_columns(
+        n_missing_factors=(n_needed - pl.col("_n_linked")).cast(pl.get_index_type())
+    )
+    columns = [
+        *keys.groups,
+        *["n_origins", "n_cells", "first_dev", "last_dev"],
+        *["n_duplicates", "n_gaps", "n_short_origins", "n_links", "n_missing_factors"],
+    ]
+    if value is not None:
+        columns.append("n_not_positive")
+    return summary.select(columns)

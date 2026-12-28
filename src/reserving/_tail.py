@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
-from numbers import Real
+import math
+from typing import Protocol
 
+import numpy as np
 from sklearn.base import BaseEstimator
+
+from reserving._utils import is_real
+
+
+class Curve(Protocol):
+    """A curve that extrapolates development factors to a tail factor."""
+
+    def tail_factor(self, dev: np.ndarray, f: np.ndarray) -> float:
+        """Tail factor from the lags `dev` and their factors `f`."""
+        ...
 
 
 class Tail(BaseEstimator):
@@ -59,26 +71,41 @@ class Tail(BaseEstimator):
     └─────┴──────────┴──────────┴──────────┴───────────┘
     """
 
-    def __init__(self, factor, *, se=None, sigma=None):
+    def __init__(
+        self,
+        factor: float | Curve,
+        *,
+        se: float | None = None,
+        sigma: float | None = None,
+    ) -> None:
         self.factor = factor
         self.se = se
         self.sigma = sigma
 
     def _check_params(self) -> None:
-        if isinstance(self.factor, Real):
-            if not float(self.factor) > 0:
-                msg = f"The tail factor must be positive, got {self.factor!r}."
+        if is_real(self.factor):
+            factor = float(self.factor)  # type: ignore[arg-type]
+            if not (factor > 0 and math.isfinite(factor)):
+                msg = (
+                    f"The tail factor must be positive and finite, got {self.factor!r}."
+                )
                 raise ValueError(msg)
-        elif not callable(getattr(self.factor, "tail_factor", None)):
+        elif isinstance(self.factor, type) or not callable(
+            getattr(self.factor, "tail_factor", None)
+        ):
             msg = (
                 "The tail factor must be a positive number or a curve with a "
-                f"tail_factor method, e.g. ExponentialDecay, got {self.factor!r}."
+                "tail_factor method, e.g. ExponentialDecay(), got "
+                f"{self.factor!r}."
             )
             raise TypeError(msg)
         for name in ("se", "sigma"):
             value = getattr(self, name)
             if value is not None and not (
-                isinstance(value, Real) and float(value) >= 0
+                is_real(value) and float(value) >= 0 and math.isfinite(value)
             ):
-                msg = f"{name} must be a non-negative number or None, got {value!r}."
+                msg = (
+                    f"{name} must be a non-negative finite number or None, got "
+                    f"{value!r}."
+                )
                 raise ValueError(msg)

@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from typing import Literal, overload
 
 import numpy as np
 import polars as pl
+from numpy.typing import ArrayLike
 from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.utils import Tags
 from sklearn.utils.validation import check_is_fitted
 
 from reserving._keys import Keys, calendar_position, make_keys
 from reserving._projection import Projection, check_complete
-from reserving._utils import aggregate, describe_rows, join, to_int
+from reserving._utils import aggregate, check_bool, describe_rows, join, to_int
 from reserving._validation import (
     as_float_series,
     cast_keys,
@@ -45,8 +49,15 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
 
     origin: str
     dev: str
-    group_by: str | list[str] | None
+    group_by: str | Sequence[str] | None
     origin_length: int
+
+    def __sklearn_tags__(self) -> Tags:
+        tags = super().__sklearn_tags__()
+        # X is a polars frame with named key columns, not an array. This also
+        # tells scikit-learn's estimator checks that they do not apply.
+        tags.input_tags.two_d_array = False
+        return tags
 
     # ------------------------------------------------------------------
     # To be implemented by subclasses
@@ -64,7 +75,9 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
     def _check_origin_length(self) -> None:
         check_origin_length(self.origin_length)
 
-    def _check_input(self, X, y, sample_weight) -> pl.DataFrame:
+    def _check_input(
+        self, X: pl.DataFrame, y: ArrayLike, sample_weight: ArrayLike | None
+    ) -> pl.DataFrame:
         """Validate the training data and return it as a frame of cells.
 
         Returns
@@ -113,7 +126,24 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
     # ------------------------------------------------------------------
     # Prediction
     # ------------------------------------------------------------------
-    def predict(self, X, *, return_std=False):
+    @overload
+    def predict(
+        self, X: pl.DataFrame, *, return_std: Literal[False] = False
+    ) -> np.ndarray: ...
+
+    @overload
+    def predict(
+        self, X: pl.DataFrame, *, return_std: Literal[True]
+    ) -> tuple[np.ndarray, np.ndarray]: ...
+
+    @overload
+    def predict(
+        self, X: pl.DataFrame, *, return_std: bool
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]: ...
+
+    def predict(
+        self, X: pl.DataFrame, *, return_std: bool = False
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Predict the cumulative claims of cells.
 
         One value is returned for every row of `X`:
@@ -148,6 +178,7 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             matter.
         """
         check_is_fitted(self)
+        check_bool(return_std, "return_std")
         keys = self._keys()
         check_key_columns(X, keys)
         query = cast_keys(
@@ -184,12 +215,13 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
                 f"their origin period:{describe_rows(missing)}"
             )
             raise ValueError(msg)
-        y_pred = result["cumulative"].to_numpy()
+        # Arrays of their own, which the caller may modify.
+        y_pred = result["cumulative"].to_numpy(writable=True)
         if not return_std:
             return y_pred
-        return y_pred, result["std"].fill_null(0.0).to_numpy()
+        return y_pred, result["std"].fill_null(0.0).to_numpy(writable=True)
 
-    def predict_development(self, *, return_std=False) -> pl.DataFrame:
+    def predict_development(self, *, return_std: bool = False) -> pl.DataFrame:
         """Predict every cell of every origin period up to the end of development.
 
         This completes the triangle: the result contains the observed cells and
@@ -223,6 +255,7 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             If a development factor is missing that a future cell needs.
         """
         check_is_fitted(self)
+        check_bool(return_std, "return_std")
         keys = self._keys()
         projection = self._project(return_std=return_std).cells
         check_complete(projection, keys, return_std=return_std)
@@ -246,7 +279,9 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             .select(columns)
         )
 
-    def predict_ultimate(self, *, total=False, return_std=False) -> pl.DataFrame:
+    def predict_ultimate(
+        self, *, total: bool = False, return_std: bool = False
+    ) -> pl.DataFrame:
         """Predict ultimate claims and reserves.
 
         The ultimate of an origin period is its cumulative value at the end of
@@ -285,6 +320,8 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             If a development factor is missing that a future cell needs.
         """
         check_is_fitted(self)
+        check_bool(total, "total")
+        check_bool(return_std, "return_std")
         keys = self._keys()
         projection = self._project(return_std=return_std)
         check_complete(projection.cells, keys, return_std=return_std)

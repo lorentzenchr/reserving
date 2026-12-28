@@ -165,9 +165,14 @@ def test_diagonal_split_errors(taylor_ashe):
     with pytest.raises(ValueError, match="too few diagonals for n_splits=3 and test"):
         list(DiagonalSplit(n_splits=3, test_size=4).split(X))
     assert len(list(DiagonalSplit(n_splits=8).split(X))) == 8
-    for params in ({"n_splits": 0}, {"test_size": 0}, {"origin_length": 1.5}):
+    for params in (
+        *({"n_splits": 0}, {"test_size": 0}, {"origin_length": 1.5}),
+        *({"n_splits": True}, {"test_size": 1.0}),
+    ):
         with pytest.raises(ValueError, match="must be a positive integer"):
             list(DiagonalSplit(**params).split(X))
+    with pytest.raises(ValueError, match="X has no rows"):
+        list(DiagonalSplit().split(X.clear()))
     with pytest.raises(ValueError, match=r"X is missing the columns \['lob'\]"):
         list(DiagonalSplit(group_by="lob").split(X))
     with pytest.raises(TypeError, match=r"X must be a polars\.DataFrame"):
@@ -469,6 +474,12 @@ def test_scorer_errors(backtest):
         make_scorer(mean_absolute_error, dev=2.0)
     with pytest.raises(ValueError, match=r"\['_region'\] in by start with an under"):
         make_scorer(mean_absolute_error, by=["origin", "_region"])
+    # No iterator: it would be empty at the second call of the scorer.
+    for by in (3, ["origin", 1], iter(["origin"])):
+        with pytest.raises(TypeError, match="by must be a list of column names"):
+            make_scorer(mean_absolute_error, by=by)
+    with pytest.raises(TypeError, match="greater_is_better must be True or False"):
+        make_scorer(mean_absolute_error, greater_is_better="no")
     # Without the group column, cells cannot be identified.
     with pytest.raises(ValueError, match="y has 3 elements, but X has"):
         make_scorer(mean_absolute_error, group_by="lob")(cl, X_test, y_test[:3])

@@ -6,7 +6,8 @@ import pytest
 from numpy.testing import assert_allclose
 from polars.testing import assert_frame_equal
 from sklearn.base import clone
-from sklearn.exceptions import NotFittedError
+from sklearn.exceptions import NotFittedError, SkipTestWarning
+from sklearn.utils import estimator_checks
 
 from reserving import (
     ChainLadder,
@@ -311,6 +312,15 @@ def test_predict_errors(taylor_ashe):
         cl.predict(X.to_numpy())
     with pytest.raises(TypeError, match="must have an integer dtype"):
         cl.predict(X.with_columns(pl.col("dev").cast(pl.Float64)))
+    # A string such as "no" would count as True.
+    with pytest.raises(TypeError, match="return_std must be True or False, got 'no'"):
+        cl.predict(X, return_std="no")
+    with pytest.raises(TypeError, match="return_std must be True or False"):
+        cl.predict_development(return_std=1)
+    with pytest.raises(TypeError, match="return_std must be True or False"):
+        cl.predict_ultimate(return_std="yes")
+    with pytest.raises(TypeError, match="total must be True or False"):
+        cl.predict_ultimate(total="no")
 
     # Group columns must be convertible to the types of the training data.
     grouped = X.with_columns(lob=pl.lit(1))
@@ -931,6 +941,22 @@ def test_total_does_not_depend_on_other_groups(taylor_ashe):
     )
 
 
+def test_sigma_is_only_extrapolated_from_the_two_lags_before():
+    """Not from earlier lags, if the lags directly before have no link."""
+    rng = np.random.default_rng(0)
+    # Four young origin periods on the latest diagonal, and an old one whose
+    # history is only known from lag 6 on. No link leads to the lags 5 and 6.
+    cells = [(6, 1), (6, 2), (6, 3), (6, 4), (7, 1), (7, 2), (7, 3), (8, 1), (8, 2)]
+    cells += [(9, 1), (0, 6), (0, 7)]
+    X = pl.DataFrame(cells, schema=["origin", "dev"], orient="row")
+    cl = ChainLadder().fit(X, rng.uniform(100, 200, size=X.height))
+    factors = cl.factors_
+    assert factors["dev"].to_list() == [2, 3, 4, 7]
+    assert factors["n_links"].to_list() == [3, 2, 1, 1]
+    # Lag 4 has the lags 2 and 3 before it, lag 7 has nothing.
+    assert factors["sigma"].is_null().to_list() == [False, False, False, True]
+
+
 def test_standard_errors_need_sigma():
     """Two origin periods give a factor, but no estimate of its uncertainty."""
     X = pl.DataFrame({"origin": [1, 1, 2], "dev": [1, 2, 1]})
@@ -941,6 +967,26 @@ def test_standard_errors_need_sigma():
     with pytest.raises(ValueError, match="needs 'sigma' and 'se'") as excinfo:
         cl.predict_ultimate(return_std=True)
     assert "{'dev': 2}" in str(excinfo.value)
+
+
+def test_predict_returns_arrays_of_its_own(taylor_ashe):
+    """The caller may modify them, as with any scikit-learn estimator."""
+    X, y = taylor_ashe
+    cl = ChainLadder().fit(X, y)
+    for array in (cl.predict(X), *cl.predict(X, return_std=True)):
+        assert array.flags.writeable
+        array[:] = -1.0
+    assert_allclose(cl.predict(X), y)
+    assert_allclose(cl.cells_["value"], y)
+
+
+def test_tail_lag_must_fit_into_the_type_of_the_lag(taylor_ashe):
+    X, y = taylor_ashe
+    X = X.with_columns((pl.col("dev") + 117).cast(pl.Int8))
+    assert X["dev"].max() == 127
+    assert ChainLadder().fit(X, y).factors_["dev"].max() == 127
+    with pytest.raises(ValueError, match="lag 128, which does not fit into the type"):
+        ChainLadder(tail=1.05).fit(X, y)
 
 
 def test_equal_link_ratios_give_zero_sigma():
@@ -958,18 +1004,28 @@ def test_equal_link_ratios_give_zero_sigma():
         ({"alpha": "1"}, ValueError, "alpha must be a finite number"),
         ({"alpha": float("nan")}, ValueError, "alpha must be a finite number"),
         ({"alpha": True}, ValueError, "alpha must be a finite number"),
+        ({"alpha": 200}, ValueError, "cannot be computed with alpha=200"),
+        ({"alpha": -200}, ValueError, "cannot be computed with alpha=-200"),
         ({"last_n": 0}, ValueError, "last_n must be a positive integer or None"),
         ({"last_n": 2.5}, ValueError, "last_n must be a positive integer or None"),
+        ({"last_n": True}, ValueError, "last_n must be a positive integer or None"),
         ({"origin_length": 0}, ValueError, "origin_length must be a positive integer"),
         ({"origin_length": None}, ValueError, "origin_length must be a positive"),
         ({"smoother": "whittaker"}, TypeError, "smoother must be a smoother"),
+        # The class instead of an instance.
+        ({"smoother": WhittakerHenderson}, TypeError, "smoother must be a smoother"),
+        ({"tail": Tail}, TypeError, "tail must be a number, a Tail or None"),
+        ({"tail": True}, TypeError, "tail must be a number, a Tail or None"),
+        ({"tail": float("inf")}, ValueError, "must be positive and finite"),
         ({"factors": {"dev": [2], "f": [1.5]}}, TypeError, "factors must be a polars"),
         ({"tail": "1.05"}, TypeError, "tail must be a number, a Tail or None"),
         ({"tail": 0}, ValueError, "tail factor must be positive"),
-        ({"tail": Tail(1.05, se=-1)}, ValueError, "se must be a non-negative number"),
+        ({"tail": Tail(1.05, se=-1)}, ValueError, "se must be a non-negative finite"),
         ({"origin": "f"}, ValueError, "reserved"),
         ({"dev": "origin"}, ValueError, "must be different columns"),
-        ({"group_by": 3}, TypeError, "is not iterable"),
+        ({"group_by": 3}, TypeError, "group_by must be a column name"),
+        # An iterator would be empty at its second use.
+        ({"group_by": iter(["lob"])}, TypeError, "group_by must be a column name"),
     ],
 )
 def test_invalid_parameters(taylor_ashe, params, error, match):
@@ -998,6 +1054,10 @@ def test_invalid_input(taylor_ashe):
         cl.fit(X, y.cast(pl.String))
     with pytest.raises(TypeError, match="y could not be converted"):
         cl.fit(X, [[1.0, 2.0], [3.0]] * 27 + [[1.0]])
+    with pytest.raises(ValueError, match=r"y must be one-dimensional.*\(55, 1\)"):
+        cl.fit(X, y.to_numpy().reshape(-1, 1))
+    with pytest.raises(ValueError, match="sample_weight must be one-dimensional"):
+        cl.fit(X, y, sample_weight=np.ones((X.height, 1)))
     with pytest.raises(ValueError, match="duplicate cells"):
         cl.fit(pl.concat([X, X]), pl.concat([y, y]))
     with pytest.raises(ValueError, match="must be consecutive integers"):
@@ -1071,3 +1131,45 @@ def test_pickle(two_lobs):
     assert_frame_equal(
         restored.predict_ultimate(return_std=True), cl.predict_ultimate(return_std=True)
     )
+
+
+# Checks of scikit-learn that do not fit the estimator on arrays. They test the
+# conventions for parameters, cloning and the unfitted state.
+SKLEARN_CHECKS = [
+    "check_do_not_raise_errors_in_init_or_set_params",
+    "check_estimator_cloneable",
+    "check_estimator_repr",
+    "check_estimators_unfitted",
+    "check_get_params_invariance",
+    "check_mixin_order",
+    "check_no_attributes_set_in_init",
+    "check_parameters_default_constructible",
+    "check_set_params",
+    "check_valid_tag_types",
+]
+
+
+@pytest.mark.parametrize("name", SKLEARN_CHECKS)
+@pytest.mark.parametrize(
+    "estimator",
+    [ChainLadder(), ChainLadder(smoother=WhittakerHenderson(), tail=Tail(1.05))],
+    ids=["default", "with parameter objects"],
+)
+def test_conventions_of_scikit_learn(estimator, name):
+    check = getattr(estimator_checks, name, None)
+    if check is None:
+        pytest.skip(f"This version of scikit-learn has no {name}.")
+    check(type(estimator).__name__, estimator)
+
+
+def test_check_estimator_of_scikit_learn():
+    """X is a frame with named columns, so the checks on arrays do not apply.
+
+    The tags say so, and `check_estimator` then skips these checks instead of
+    failing. Without the tag, about 40 of them fail.
+    """
+    cl = ChainLadder()
+    assert not cl.__sklearn_tags__().input_tags.two_d_array
+    with pytest.warns(SkipTestWarning, match="Can't test estimator ChainLadder"):
+        results = estimator_checks.check_estimator(cl, on_fail=None)
+    assert [result["status"] for result in results] == ["passed"] * len(results)

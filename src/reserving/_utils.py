@@ -1,10 +1,12 @@
-"""Small polars helpers used across the package."""
+"""Small helpers used across the package."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from numbers import Integral, Real
 from typing import Any, Literal
 
+import numpy as np
 import polars as pl
 
 
@@ -60,6 +62,23 @@ def group_slices(
         )
         for row in runs.iter_rows(named=True)
     ]
+
+
+def is_real(value: object) -> bool:
+    """Whether `value` is a real number. A bool is not a number here."""
+    return isinstance(value, Real) and not isinstance(value, (bool, np.bool_))
+
+
+def is_integer(value: object) -> bool:
+    """Whether `value` is an integer. A bool is not a number here."""
+    return isinstance(value, Integral) and not isinstance(value, (bool, np.bool_))
+
+
+def check_bool(value: object, name: str) -> None:
+    """Raise if `value` is not a bool, e.g. a string such as "no"."""
+    if not isinstance(value, (bool, np.bool_)):
+        msg = f"{name} must be True or False, got {value!r}."
+        raise TypeError(msg)
 
 
 def to_int(value: object) -> int:

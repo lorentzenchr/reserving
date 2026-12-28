@@ -13,7 +13,7 @@ from reserving._triangle import (
     to_long,
     to_wide,
 )
-from reserving._validation import validate_triangle
+from reserving._validation import triangle_summary, validate_triangle
 
 __all__ = [
     "ChainLadder",
@@ -29,5 +29,6 @@ __all__ = [
     "to_incremental",
     "to_long",
     "to_wide",
+    "triangle_summary",
     "validate_triangle",
 ]
