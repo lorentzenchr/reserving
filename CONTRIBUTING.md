@@ -143,13 +143,25 @@ Then run `pixi install --all`.
 pixi add --feature test hypothesis
 ```
 
-**Update all packages to their newest versions.**
+**Update all packages to their newest versions.** Dependabot does not support
+pixi, so this is done by hand from time to time.
 
 ```
 pixi update
 pixi run check
 pixi run test
 ```
+
+Afterwards, check that no runtime dependency is locked twice:
+
+```
+grep "pypi: https" pixi.lock
+```
+
+should only list `markdown_exec`. If it lists a wheel of e.g. scipy for one
+platform, the conda package of that platform lacks its PyPI name in the mapping
+that pixi uses, and pixi installs the package a second time from PyPI. This
+happened for Windows builds for Python 3.15.
 
 **Support a new Python version.** Add a feature `py3XX` and an environment `py3XX`
 in `pyproject.toml`, and add the environment to the test matrix in
@@ -161,15 +173,38 @@ in `pyproject.toml`, and add the environment to the test matrix in
 on every push to `main`:
 
 - `pixi run check` on Linux.
-- `pixi run docs-build` on Linux.
+- `pixi run docs-build` on Linux, for pull requests only.
 - `pixi run test-cov` in all four test environments on Linux, and in `py315` on
   macOS and Windows.
+
+Three more workflows:
+
+- [docs.yml](.github/workflows/docs.yml) builds the documentation on every push
+  to `main` and deploys it to GitHub Pages, i.e. the site shows the state of
+  `main`.
+- [release.yml](.github/workflows/release.yml), see [Release](#release).
+- [scorecard.yml](.github/workflows/scorecard.yml) runs the
+  [OpenSSF Scorecard](https://scorecard.dev) weekly and on every push to `main`.
+  The results are public.
+
+All actions are pinned by commit, with the version as comment, e.g.
+`actions/checkout@3d3c42e... # v7.0.1`. Dependabot proposes updates once a
+month in one pull request, see [.github/dependabot.yml](.github/dependabot.yml).
 
 ## Release
 
 A release is made by publishing a GitHub release. This triggers
-[.github/workflows/release.yml](.github/workflows/release.yml), which tests and
-builds the package and uploads it to PyPI.
+[.github/workflows/release.yml](.github/workflows/release.yml) on the tagged
+commit, with three jobs:
+
+1. *Build distributions* checks that the tag matches the version and builds the
+   sdist and the wheel.
+2. *Test the wheel* installs the built wheel into a clean environment, on the
+   oldest and the newest supported Python, and runs the tests of the installed
+   package. Only the tests of the README and of the documentation are skipped,
+   because these files are not part of the wheel.
+3. *Publish to PyPI* uploads exactly these files, if the first two jobs
+   succeeded.
 
 The version lives in [src/reserving/\_\_about\_\_.py](src/reserving/__about__.py) and
 nowhere else. Between releases, `main` carries a development version such as
@@ -193,6 +228,8 @@ Needed once, before the first release.
 3. On GitHub, go to *Settings → Environments* and create an environment named
    `pypi`. Optionally add yourself as required reviewer; every upload to PyPI then
    waits for your approval.
+4. For the documentation, go to *Settings → Pages* and set *Source* to
+   "GitHub Actions". Until then, the workflow `docs.yml` fails at its deploy job.
 
 No API token or secret is needed.
 
@@ -280,8 +317,9 @@ The example releases version 0.1.0.
 
 ### If something goes wrong
 
-- **Dry run.** To test the build in CI without publishing, start the release
-  workflow manually: `gh workflow run release.yml`. It stops after the build.
+- **Dry run.** To build and test the wheel in CI without publishing, start the
+  release workflow manually: `gh workflow run release.yml`. It stops before the
+  upload.
 - **The workflow fails before the upload**, for example because the tag does not
   match the version. Nothing was published. Delete the GitHub release and its tag,
   fix the problem on `main`, and repeat from step 6:

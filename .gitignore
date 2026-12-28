@@ -167,3 +167,8 @@ cython_debug/
 
 # macOS
 .DS_Store
+
+# uv
+# The environments of this project are managed by pixi and locked in pixi.lock.
+# A second lock file would drift from it.
+uv.lock

@@ -1,0 +1,18 @@
+# Dependabot keeps the GitHub Actions up to date, which are pinned by commit in
+# .github/workflows. It has no support for pixi: the packages in pixi.lock are
+# updated by hand with `pixi update`, see CONTRIBUTING.md.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # One pull request for all actions.
+    groups:
+      actions:
+        patterns: ["*"]
+    # Wait some days after a release before proposing it.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: MNT
