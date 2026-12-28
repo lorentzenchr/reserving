@@ -446,7 +446,7 @@ search = GridSearchCV(
         "last_n": [None, 5],
         "smoother": [None, rs.WhittakerHenderson()],
     },
-    cv=rs.DiagonalSplit(n_splits=3, group_by="lob"),
+    cv=rs.DiagonalSplit(n_splits=3, group_by="lob", diagonals="group"),
     scoring=rs.make_scorer(mean_gamma_deviance, cells="latest"),
 )
 search.fit(both.drop("claims"), both["claims"])
@@ -460,6 +460,13 @@ print(results.sort("score", descending=True).head(5))
 
 scikit-learn maximises scores, so the scorer returns the negative error: the best
 model is at the top. `search.best_estimator_` is that model, refitted on all data.
+
+The two triangles end at different dates: the mortgage triangle has one diagonal
+less. `DiagonalSplit` then asks how to align the splits. With
+`diagonals="group"`, every split cuts each triangle relative to its own latest
+diagonal, so both are tested in all splits. With `diagonals="calendar"`, every
+split is one valuation date for all triangles, as for a portfolio that is valued
+as a whole; the latest split would then test the motor triangle only.
 
 The two triangles differ in size by a factor of about 100, so the metric has to
 be a relative one. The Gamma deviance is one: it only depends on the ratio of

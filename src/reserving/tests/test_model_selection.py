@@ -4,7 +4,7 @@ import numpy as np
 import polars as pl
 import pytest
 import sklearn
-from numpy.testing import assert_allclose
+from numpy.testing import assert_allclose, assert_array_equal
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.metrics import (
     mean_absolute_error,
@@ -65,7 +65,9 @@ def test_diagonal_split(taylor_ashe):
 @pytest.mark.parametrize("group_by", [None, "lob"])
 def test_test_cells_can_be_predicted(taylor_ashe, two_lobs, test_size, group_by):
     X, y = taylor_ashe if group_by is None else two_lobs
-    cv = DiagonalSplit(n_splits=2, test_size=test_size, group_by=group_by)
+    cv = DiagonalSplit(
+        n_splits=2, test_size=test_size, group_by=group_by, diagonals="calendar"
+    )
     for train, test in cv.split(X):
         assert len(set(train) & set(test)) == 0
         assert len(set(test)) == len(test) > 0
@@ -114,7 +116,8 @@ def test_diagonal_split_groups(two_lobs):
     # Mortgage ends one diagonal earlier than motor.
     position = (X["origin"] + X["dev"]).to_numpy()
     lob = X["lob"].to_numpy()
-    (train, test), (last_train, last_test) = DiagonalSplit(2, group_by="lob").split(X)
+    cv = DiagonalSplit(2, group_by="lob", diagonals="calendar")
+    (train, test), (last_train, last_test) = cv.split(X)
     assert position[train].max() == 9
     assert set(position[test]) == {10}
     assert set(lob[test]) == {"motor", "mortgage"}
@@ -125,6 +128,68 @@ def test_diagonal_split_groups(two_lobs):
     first_test = X[test]
     assert first_test.filter(lob="motor")["dev"].max() == 8
     assert first_test.filter(lob="mortgage")["dev"].max() == 8
+
+
+def test_diagonal_split_asks_how_to_align_groups(two_lobs, taylor_ashe):
+    """Groups that end on different diagonals need a decision of the user."""
+    X, _ = two_lobs
+    with pytest.raises(ValueError, match="end on different diagonals") as error:
+        list(DiagonalSplit(2, group_by="lob").split(X))
+    message = str(error.value)
+    assert "{'lob': 'mortgage'}: 1" in message
+    assert "diagonals='calendar'" in message
+    assert "diagonals='group'" in message
+    with pytest.raises(ValueError, match="diagonals must be 'calendar', 'group'"):
+        list(DiagonalSplit(2, group_by="lob", diagonals="origin").split(X))
+
+    # Groups that end on the same diagonal need none: all choices agree.
+    X, _ = taylor_ashe
+    same = pl.concat([X.with_columns(lob=pl.lit(name)) for name in ("a", "b")])
+    splits = {
+        diagonals: list(
+            DiagonalSplit(2, group_by="lob", diagonals=diagonals).split(same)
+        )
+        for diagonals in (None, "calendar", "group")
+    }
+    for diagonals in ("calendar", "group"):
+        for (train, test), (expected_train, expected_test) in zip(
+            splits[diagonals], splits[None], strict=True
+        ):
+            assert_array_equal(train, expected_train)
+            assert_array_equal(test, expected_test)
+    # Without groups, the parameter has no effect.
+    for (train, test), (expected_train, expected_test) in zip(
+        DiagonalSplit(2, diagonals="group").split(X),
+        DiagonalSplit(2).split(X),
+        strict=True,
+    ):
+        assert_array_equal(train, expected_train)
+        assert_array_equal(test, expected_test)
+
+
+def test_diagonal_split_per_group(two_lobs):
+    """With diagonals='group', every group is split as if it were alone."""
+    X, _ = two_lobs
+    X = X.with_row_index("row")
+    cv = DiagonalSplit(2, test_size=2, group_by="lob", diagonals="group")
+    splits = list(cv.split(X.drop("row")))
+    for lob in ("motor", "mortgage"):
+        alone = X.filter(lob=lob)
+        expected = DiagonalSplit(2, test_size=2).split(alone.select("origin", "dev"))
+        for (train, test), (alone_train, alone_test) in zip(
+            splits, expected, strict=True
+        ):
+            is_lob = X["lob"].to_numpy() == lob
+            assert_array_equal(
+                train[is_lob[train]], alone["row"].to_numpy()[alone_train]
+            )
+            assert_array_equal(test[is_lob[test]], alone["row"].to_numpy()[alone_test])
+    # Mortgage ends one diagonal earlier than motor and is still tested last.
+    last_test = X[splits[-1][1]]
+    assert last_test.filter(lob="mortgage")["dev"].len() > 0
+    position = last_test.select(p=pl.col("origin") + pl.col("dev"), lob="lob")
+    assert position.filter(lob="motor")["p"].max() == 11
+    assert position.filter(lob="mortgage")["p"].max() == 10
 
 
 def test_diagonal_split_origin_length():
@@ -194,15 +259,17 @@ def _ragged_triangles(rng: np.random.Generator) -> pl.DataFrame:
     return pl.DataFrame(rows, schema=["lob", "origin", "dev", "claims"], orient="row")
 
 
+@pytest.mark.parametrize("diagonals", ["calendar", "group"])
 @pytest.mark.parametrize("seed", range(40))
-def test_test_cells_of_ragged_triangles_can_be_predicted(seed):
+def test_test_cells_of_ragged_triangles_can_be_predicted(seed, diagonals):
     """Origin periods that start late leave gaps in the lags with a factor."""
     df = _ragged_triangles(np.random.default_rng(seed))
     X, y = df.drop("claims"), df["claims"]
     n_splits = 0
     for params in ({"n_splits": 1}, {"n_splits": 2}, {"n_splits": 2, "test_size": 2}):
         try:
-            splits = list(DiagonalSplit(**params, group_by="lob").split(X))
+            cv = DiagonalSplit(**params, group_by="lob", diagonals=diagonals)
+            splits = list(cv.split(X))
         except ValueError as error:
             assert "has an empty training or test set" in str(error)
             continue
@@ -257,7 +324,7 @@ def test_diagonal_split_validates_the_triangle(taylor_ashe, two_lobs):
 def test_diagonal_split_repr():
     assert repr(DiagonalSplit(2, group_by="lob")) == (
         "DiagonalSplit(n_splits=2, test_size=1, origin='origin', dev='dev', "
-        "group_by='lob', origin_length=1)"
+        "group_by='lob', origin_length=1, diagonals=None)"
     )
 
 
@@ -268,7 +335,11 @@ def test_diagonal_split_repr():
 def backtest(two_lobs):
     """A model fitted on all but the latest 2 diagonals, and these as test set."""
     X, y = two_lobs
-    train, test = next(iter(DiagonalSplit(1, test_size=2, group_by="lob").split(X)))
+    train, test = next(
+        iter(
+            DiagonalSplit(1, test_size=2, group_by="lob", diagonals="calendar").split(X)
+        )
+    )
     cl = ChainLadder(group_by="lob").fit(X[train], y[train])
     X_test, y_test = X[test], y[test]
     frame = X_test.with_columns(actual=y_test, predicted=pl.Series(cl.predict(X_test)))
@@ -418,7 +489,9 @@ def test_scorer_takes_the_key_columns_from_the_estimator(backtest, two_lobs):
     renamed = X.rename({"origin": "uw", "dev": "lag", "lob": "company"})
     train, test = next(
         iter(
-            DiagonalSplit(1, origin="uw", dev="lag", group_by="company").split(renamed)
+            DiagonalSplit(
+                1, origin="uw", dev="lag", group_by="company", diagonals="group"
+            ).split(renamed)
         )
     )
     other = ChainLadder(origin="uw", dev="lag", group_by="company")
@@ -435,7 +508,11 @@ def test_scorer_finds_the_estimator_in_wrappers(backtest, two_lobs):
     scorer = make_scorer(mean_absolute_error, cells="latest")
     expected = scorer(cl, X_test, y_test)
     X, y = two_lobs
-    train, _ = next(iter(DiagonalSplit(1, test_size=2, group_by="lob").split(X)))
+    train, _ = next(
+        iter(
+            DiagonalSplit(1, test_size=2, group_by="lob", diagonals="calendar").split(X)
+        )
+    )
     pipeline = Pipeline([("model", ChainLadder(group_by="lob"))])
     pipeline.fit(X[train], y[train])
     assert_allclose(scorer(pipeline, X_test, y_test), expected)
@@ -445,7 +522,7 @@ def test_scorer_finds_the_estimator_in_wrappers(backtest, two_lobs):
     search = GridSearchCV(
         ChainLadder(group_by="lob"),
         {"alpha": [1.0]},
-        cv=DiagonalSplit(1, group_by="lob"),
+        cv=DiagonalSplit(1, group_by="lob", diagonals="calendar"),
         scoring=scorer,
     ).fit(X[train], y[train])
     assert_allclose(scorer(search, X_test, y_test), expected)
@@ -640,7 +717,7 @@ def test_grid_search_nested_parameters_and_groups(two_lobs):
             "smoother__lamb": [0.01, 1.0, 100.0, "reml"],
             "smoother__start_dev": [None, 4],
         },
-        cv=DiagonalSplit(n_splits=2, group_by="lob"),
+        cv=DiagonalSplit(n_splits=2, group_by="lob", diagonals="group"),
         scoring={
             "cell": make_scorer(mean_absolute_percentage_error, group_by="lob"),
             "total": make_scorer(mean_absolute_error, by=["lob"], group_by="lob"),

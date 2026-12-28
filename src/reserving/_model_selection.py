@@ -67,10 +67,24 @@ class DiagonalSplit:
     dev : str, default="dev"
         Column of `X` with the development lag.
     group_by : str, list of str or None, default=None
-        Columns of `X` that identify independent triangles. The diagonals are
-        the same for all groups.
+        Columns of `X` that identify independent triangles.
     origin_length : int, default=1
         Number of development periods per origin period.
+    diagonals : {"calendar", "group"} or None, default=None
+        How the diagonals of several groups are aligned. This only matters if
+        the groups end on different diagonals, i.e. at different valuation
+        dates.
+
+        - ``"calendar"``: every split cuts all groups at the same valuation
+          date, counted back from the latest diagonal of all groups. A group
+          that ends earlier has fewer or no cells in the latest test sets. This
+          suits a portfolio that is valued as a whole.
+        - ``"group"``: every split cuts each group relative to its own latest
+          diagonal. All groups are tested in all splits, at different
+          valuation dates. This suits independent triangles, and it is how
+          `last_n` of the estimators counts diagonals.
+        - None: the groups must end on the same diagonal. Otherwise, an error
+          asks for one of the two choices.
 
     See Also
     --------
@@ -114,6 +128,7 @@ class DiagonalSplit:
         dev: str = "dev",
         group_by: str | Sequence[str] | None = None,
         origin_length: int = 1,
+        diagonals: Literal["calendar", "group"] | None = None,
     ) -> None:
         self.n_splits = n_splits
         self.test_size = test_size
@@ -121,12 +136,13 @@ class DiagonalSplit:
         self.dev = dev
         self.group_by = group_by
         self.origin_length = origin_length
+        self.diagonals = diagonals
 
     def __repr__(self) -> str:
         return (
             f"DiagonalSplit(n_splits={self.n_splits!r}, test_size={self.test_size!r}, "
             f"origin={self.origin!r}, dev={self.dev!r}, group_by={self.group_by!r}, "
-            f"origin_length={self.origin_length!r})"
+            f"origin_length={self.origin_length!r}, diagonals={self.diagonals!r})"
         )
 
     def get_n_splits(
@@ -174,6 +190,12 @@ class DiagonalSplit:
                 msg = f"{name} must be a positive integer, got {value!r}."
                 raise ValueError(msg)
         check_origin_length(self.origin_length)
+        if self.diagonals not in (None, "calendar", "group"):
+            msg = (
+                "diagonals must be 'calendar', 'group' or None, got "
+                f"{self.diagonals!r}."
+            )
+            raise ValueError(msg)
         keys = make_keys(self.origin, self.dev, self.group_by)
         check_key_columns(X, keys)
         if X.height == 0:
@@ -192,6 +214,7 @@ class DiagonalSplit:
             .with_row_index("_row")
             .with_columns(_position=calendar_position(keys, self.origin_length))
         )
+        cells = self._align(cells, keys)
         latest = to_int(cells["_position"].max())
         for split in range(self.n_splits, 0, -1):
             cut = latest - split * self.test_size
@@ -248,6 +271,46 @@ class DiagonalSplit:
                 train["_row"].to_numpy().astype(np.intp),
                 test["_row"].to_numpy().astype(np.intp),
             )
+
+    def _align(self, cells: pl.DataFrame, keys: Keys) -> pl.DataFrame:
+        """Align the calendar positions of the groups according to `diagonals`."""
+        if not keys.groups:
+            return cells
+        end = over(pl.col("_position").max(), keys.groups)
+        if self.diagonals == "group":
+            return cells.with_columns(_position=pl.col("_position") - end)
+        if self.diagonals == "calendar":
+            return cells
+        earlier = (
+            cells.group_by(keys.groups)
+            .agg(_end=pl.col("_position").max())
+            .with_columns(_earlier=pl.col("_end").max() - pl.col("_end"))
+            .filter(pl.col("_earlier") > 0)
+            .sort(
+                "_earlier", *keys.groups, descending=[True, *[False] * len(keys.groups)]
+            )
+        )
+        if earlier.height == 0:
+            return cells
+        rows = [
+            f"{ {name: row[name] for name in keys.groups} }: {row['_earlier']}"
+            for row in earlier.head(5).iter_rows(named=True)
+        ]
+        if earlier.height > 5:
+            rows.append(f"... and {earlier.height - 5} more")
+        msg = (
+            "The groups of X end on different diagonals, i.e. at different "
+            "valuation dates. The following groups end earlier than the latest "
+            "one, by this number of development periods:\n  "
+            + "\n  ".join(rows)
+            + "\nChoose how the splits are aligned with the parameter diagonals:\n"
+            "  - diagonals='calendar' cuts all groups at the same valuation "
+            "dates. A group that ends earlier has fewer or no cells in the "
+            "latest test sets.\n"
+            "  - diagonals='group' cuts each group relative to its own latest "
+            "diagonal."
+        )
+        raise ValueError(msg)
 
 
 class _TriangleScorer:

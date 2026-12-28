@@ -28,7 +28,9 @@ This will become version 0.1.0, the first release.
 - Tail factors: `Tail`, as a number or estimated by a curve, with its
   uncertainty.
 - Model selection with scikit-learn: the splitter `DiagonalSplit` and
-  `make_scorer`.
+  `make_scorer`. For groups that end at different valuation dates,
+  `DiagonalSplit(diagonals=...)` chooses between the same valuation dates for
+  all groups and diagonals counted per group.
 - Helper functions for triangles in long format: `validate_triangle`,
   `triangle_summary`, `to_wide`, `to_long`, `to_cumulative`, `to_incremental`
   and `link_ratios`.

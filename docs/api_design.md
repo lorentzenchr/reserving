@@ -546,10 +546,12 @@ search = GridSearchCV(
 ).fit(X, y)
 ```
 
-*Open:* the diagonals of `DiagonalSplit` are the same for all groups, i.e. a
-fold is one valuation date, while `last_n` counts from the latest diagonal of
-each group. For groups that end at different dates, the latest folds then test
-only some of the groups. A parameter could choose between the two.
+*Decision:* groups that end at different valuation dates need the parameter
+`diagonals`. `"calendar"` makes every fold one valuation date for all groups,
+so the latest folds test only some of the groups. `"group"` counts from the
+latest diagonal of each group, like `last_n`. The default None raises for such
+data and names both choices. A silent default would be wrong for one of the
+two uses, and a warning would be shown in every fold of a search.
 
 The splitter reads the key columns from `X` and never sees the estimator, so it
 needs the column names again: `group_by` whenever the estimator has it, `origin`
@@ -974,9 +976,7 @@ diagonal cannot see.
 6. **Plotting library and plot API**, see [§15].
 7. **Persistence format** and its version, see [§16].
 8. **Defaults of the smoother**, see [§10].
-9. **Diagonals of `DiagonalSplit`** for groups that end at different dates,
-   see [§11].
-10. **A parameter for the expected last lag**, see [§18].
+9. **A parameter for the expected last lag**, see [§18].
 
 ## 21. Out of scope for now
 

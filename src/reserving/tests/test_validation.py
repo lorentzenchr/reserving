@@ -216,7 +216,8 @@ def _results(name: str) -> dict[str, pl.DataFrame]:
         factors=overrides,
         tail=Tail(1.02, se=0.01, sigma=5.0),
     ).fit(X, y, sample_weight=weight)
-    train, test = next(iter(DiagonalSplit(n_splits=2, group_by=name).split(X)))
+    cv = DiagonalSplit(n_splits=2, group_by=name, diagonals="calendar")
+    train, test = next(iter(cv.split(X)))
     model = ChainLadder(group_by=name).fit(X[train], y[train])
     scorer = make_scorer(mean_squared_error, scale="incremental", weighted=True)
     score = scorer(model, X[test], y[test], sample_weight=weight[test])
