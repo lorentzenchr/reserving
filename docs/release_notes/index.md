@@ -3,7 +3,7 @@
 All notable changes of the package, with one page per minor version. Patch
 versions are listed on the page of their minor version.
 
-- [Version 0.1](0.1.md), not released yet
+- [Version 0.1](0.1.md), released on 2026-12-28
 
 The documentation exists in two versions: for the
 [latest release](https://lorentzenchr.github.io/reserving/stable/) and for the
