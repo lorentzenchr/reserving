@@ -100,8 +100,8 @@ to the data.
 
 ### Factors without an estimate of their uncertainty
 
-Some factors have no estimate of their uncertainty. The package then says so
-instead of assuming a value:
+Some factors have no estimate of their uncertainty. The package then follows a
+stated rule or refuses standard errors, instead of silently assuming a value:
 
 | Case | Behaviour |
 |---|---|

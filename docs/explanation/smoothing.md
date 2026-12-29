@@ -34,9 +34,9 @@ The defaults follow two simulation studies, with backtests on triangles of the R
 package ChainLadder and on portfolios of a claims simulator. They covered
 yearly lags with 10 to 40 origin periods, and yearly origin periods with
 quarterly lags with 39 to 119 factors, among them liability business with up to
-30 years of development and incurred claims with factors below 1. The numbers below are
-ratios of mean squared errors against the factors as estimated. Below 1 is
-better.
+30 years of development and incurred claims with factors below 1. The numbers
+below are ratios of mean squared errors against the factors as estimated. Below
+1 is better.
 
 **Smoothing helps what depends on single factors.** With the best penalty for
 each of 30 simulated settings with quarterly lags, smoothing from lag 5 on:
@@ -60,10 +60,9 @@ claims grow with the exposure. The factors are large and drop sharply after the
 end of the period. A smoother cannot follow this kink and distorts the factors
 around it. With quarterly lags and the penalty chosen by REML, smoothing all
 lags made the ultimates per origin period 17 % worse on average and several
-times worse in single cases.
-Starting after two origin periods avoids it, which is the default
-`start_dev="auto"`: lag 3 for yearly origin periods with yearly lags, lag 9 with
-quarterly lags.
+times worse in single cases. Starting after two origin periods avoids it, which
+is the default `start_dev="auto"`: lag 3 for yearly origin periods with yearly
+lags, lag 9 with quarterly lags.
 
 **No rule for the penalty is safe everywhere.** Total ultimate, start after two
 origin periods:
@@ -83,9 +82,9 @@ of the pattern away. The default `lamb=0.03` is the cautious choice. For the
 total ultimate, it was never notably worse than no smoothing in either unit of
 the lags. For single origin periods it was worse in some settings, mostly by
 a few percent, and by 27 % for one long-tailed portfolio with yearly lags. It
-leaves some of the possible gain unused with quarterly lags, which
-tolerate values up to about 1. Cross-validation on diagonals with `GridSearchCV` is possible, but was
-as often worse as better.
+leaves some of the possible gain unused with quarterly lags, which tolerate
+values up to about 1. Cross-validation on diagonals with `GridSearchCV` is
+possible, but was as often worse as better.
 
 ## When not to smooth
 

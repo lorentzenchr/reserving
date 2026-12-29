@@ -70,7 +70,6 @@ refuses it. A weight of zero lets the fit run, but it is not a neutral repair:
 the claims that follow a zero are then left out of the factor, which becomes too
 low. Longer origin periods or fewer groups are the better remedy.
 
-
 ## Set factors by judgement
 
 Factors selected by judgement, a market pattern, or the factors of another model

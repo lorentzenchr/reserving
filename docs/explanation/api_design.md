@@ -446,7 +446,7 @@ returns arrays.
 | Case | Behaviour |
 |---|---|
 | Lag with a single link ($n_j = 1$) | $\hat\sigma_j$ is extrapolated with the rule of Mack (1993). Other rules can be added as an option. |
-| Tail factor | `sigma` and `se` must be given, or a rule must be chosen by name. Without them, point predictions work and `return_std=True` raises an error. |
+| Tail factor | `sigma` and `se` must be given. Without them, point predictions work and `return_std=True` raises an error. Rules that are chosen by name can be added as an option. |
 | Override | `sigma` and `se` from the override frame. Without them, point predictions work and `return_std=True` raises an error for the cells that need the factor, see [§8]. |
 | Smoothed factor | `sigma` and `se` of the raw fit are carried over. This is an approximation and is documented as such. The bootstrap repeats the smoothing in every replicate and does not need it. |
 
@@ -508,7 +508,8 @@ origin years, incurred triangles with factors below 1).
 - No rule for `lamb` is safe everywhere. REML and cross-validation over origin
   periods work with 20 or more factors and fail on 10 × 10 triangles, where
   they smooth real features away. `lamb=0.03` was the only tested value that
-  was not worse than raw factors in both lag units. REML stays an option.
+  was never notably worse than raw factors in either lag unit. REML stays an
+  option.
 - The factor scale with volume weights stays. $\log(f - 1)$ is biased and
   impossible below 1, weights of $1/\mathrm{se}^2$ are unstable, and monotone
   or convex constraints fail for incurred triangles.
@@ -536,9 +537,11 @@ period. Every fold trains on all cells up to a diagonal and tests on the
 following `test_size` diagonals.
 
 - Test cells are restricted to what the training data can predict: the origin
-  must be in the training data, and the lag and all lags before it must be the
-  target of at least one training link of the same group. The cell of the
-  oldest origin is therefore never tested.
+  must be in the training data, and every lag from the one after its latest
+  training cell up to the lag of the test cell must be the target of at least
+  one training link of the same group. The cell of the oldest origin is
+  therefore never tested. A group without any link in a training set is left
+  out of that fold.
 - Late lags are estimated from few links in the truncated triangles, and a
   single 10 × 10 triangle gives a noisy score. Cross-validation is most
   convincing across many groups.
@@ -906,7 +909,7 @@ release. Only skops was tried in the prototype.
 
 | Function | Purpose |
 |---|---|
-| `validate_triangle(df, ...)` | Raise early on duplicate cells, nulls, non-integer or non-consecutive lags |
+| `validate_triangle(df, ...)` | Raise early on duplicate cells, nulls, non-integer or non-consecutive lags, and origins that end before the latest diagonal |
 | `triangle_summary(df, ...)` | One row per triangle with its size and what is wrong with it, to find the triangles that cannot be fitted among many |
 | `to_wide(df, ...)` / `to_long(df, ...)` | Display as a triangle, and read triangles from spreadsheets |
 | `link_ratios(df, ...)` | Add previous value and link ratio per row |
@@ -941,8 +944,9 @@ Contract for the key columns:
   annual origins with annual development, 4 for annual origins with quarterly
   development.
 
-Only three features need the calendar position of a cell: `last_n`,
-`predict_cashflow` and `DiagonalSplit`. It is defined as
+Only four features need the calendar position of a cell: the check of the
+latest diagonal, `last_n`, the column `calendar` of `predict_development` and
+`predict_cashflow`, and `DiagonalSplit`. It is defined as
 `origin * origin_length + dev - first_dev`, in units of development periods.
 
 **Groups.** `group_by` names the columns that identify independent triangles, e.g.
@@ -1075,3 +1079,4 @@ The code is laid out for the extensions:
 [§18]: #18-granularity-and-groups
 [§19]: #19-dependencies
 [§20]: #20-open-questions
+[§22]: #22-implementation-status

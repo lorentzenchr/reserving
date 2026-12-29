@@ -53,6 +53,5 @@ The same mechanism handles several measures of one portfolio, such as paid and
 incurred claims, or claim numbers and claim amounts: put the measure into a column
 and add it to `group_by`.
 
-
 For a backtest across groups, see
 [Select a model by backtesting](model_selection.md).

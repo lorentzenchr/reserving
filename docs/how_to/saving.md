@@ -30,6 +30,5 @@ restored = pickle.loads(pickle.dumps(cl))
 print(restored.predict_ultimate(total=True).equals(cl.predict_ultimate(total=True)))
 ```
 
-
 A format that is safe to load and independent of the package versions is
 planned, see the [design of the API](../explanation/api_design.md).

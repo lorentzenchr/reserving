@@ -78,7 +78,6 @@ print(f"lamb = {chosen.smoothing_['lamb'].item():.1e}")
     large `lamb` can push late factors below 1, and smoothing the first factors
     can change the youngest origin periods a lot.
 
-
 ## Add a tail factor
 
 The second triangle of Mack (1993) is not fully developed after 9 years. Mack
