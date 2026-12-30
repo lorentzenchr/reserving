@@ -39,9 +39,11 @@ class Projection:
     totals : polars.DataFrame or None
         If standard errors were requested: one row per group with the group
         columns and the same three columns for the sum of all ultimates of the
-        group, null or NaN as for the cells. The process errors of the origin
+        group, null as for the cells. The process errors of the origin
         periods are independent, so their variances add up. The parameter
         errors do not, because all origins share the same estimated factors.
+        Origin periods with a latest observed value of zero are left out of
+        this sum. It is NaN if a latest observed value is negative.
     """
 
     cells: pl.DataFrame
@@ -130,6 +132,9 @@ def project(
         parameter_variance = np.full((n_series, n_lags), np.nan)
         total_process_variance = np.zeros(n_groups)
         total_parameter_variance = np.zeros(n_groups)
+        # An origin period at zero stays at zero, and the variance of the model
+        # says nothing about it. It is left out of the total of its group.
+        in_total = start_value != 0
 
     for lag in range(1, n_lags):
         active = (start < lag) & (lag <= end[group])
@@ -153,13 +158,14 @@ def project(
             # estimation error of the factor is shared by all of them. A group
             # only takes part at the lags that one of its origin periods needs:
             # the factors of other lags may be missing without harm.
+            counted = active & in_total
             process_sum = np.bincount(
-                group[active], weights=process[active], minlength=n_groups
+                group[counted], weights=process[counted], minlength=n_groups
             )
             previous_sum = np.bincount(
-                group[active], weights=previous[active], minlength=n_groups
+                group[counted], weights=previous[counted], minlength=n_groups
             )
-            group_is_active = np.bincount(group[active], minlength=n_groups) > 0
+            group_is_active = np.bincount(group[counted], minlength=n_groups) > 0
             total_process_variance = np.where(
                 group_is_active,
                 total_process_variance * f[:, lag] ** 2 + process_sum,
@@ -194,8 +200,10 @@ def project(
             undefined[series_index],
         )
     )
-    has_future = start < end[group]
-    group_undefined = np.bincount(group[undefined & has_future], minlength=n_groups) > 0
+    # The total leaves out the origin periods at zero. Below zero, neither
+    # the variance nor the sum with the other origin periods has a meaning.
+    is_negative = (start_value < 0) & (start < end[group])
+    group_undefined = np.bincount(group[is_negative], minlength=n_groups) > 0
     totals = groups.with_columns(
         _std_columns(total_process_variance, total_parameter_variance, group_undefined)
     ).drop("_group")

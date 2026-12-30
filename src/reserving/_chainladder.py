@@ -225,7 +225,9 @@ class ChainLadder(BaseDevelopmentEstimator):
       warns for the links into this lag. A link that cannot be used, also one
       that starts from a negative value, is left out of the estimate `f_raw`.
     - A latest value of zero is a different matter: chain ladder develops it
-      by multiplication, so the ultimate is zero as well.
+      by multiplication, so the ultimate is zero as well. The standard error
+      of such an origin period is NaN, and the standard error of the total of
+      its group leaves it out. `fit` warns.
 
     The standard errors are those of Mack: the root of the mean squared error
     of prediction of the ultimate, over the whole remaining development. They
@@ -349,6 +351,8 @@ class ChainLadder(BaseDevelopmentEstimator):
             by `factors`, see the Notes of the class. If the latest observed
             value of an origin period with future cells is not positive. Its
             ultimate is then zero or negative, and its standard error is NaN.
+            The standard error of the total of its group leaves out the origin
+            periods at zero.
             Also if the smoother replaces factors that it could not use, see
             [`ExponentialDecay`][reserving.ExponentialDecay].
         """
@@ -539,7 +543,9 @@ class ChainLadder(BaseDevelopmentEstimator):
         """Warn about origin periods that are developed from zero or below.
 
         Chain ladder multiplies the latest observed value with the factors. A
-        value of zero stays zero, and the variance of the model is not defined.
+        value of zero stays zero, and the variance of the model says nothing
+        about it. The standard error of the total of a group leaves such
+        origin periods out, so it is too low.
         """
         keys = self._keys()
         not_positive = self.latest_.filter(pl.col("latest") <= 0)
@@ -553,8 +559,10 @@ class ChainLadder(BaseDevelopmentEstimator):
             f"The latest observed value of {not_positive.height} origin period(s) "
             "is not positive. Chain ladder multiplies it with the development "
             "factors, so the ultimate of such an origin period is zero or "
-            "negative, and its standard error is not defined (NaN):"
-            f"{describe_rows(not_positive.sort(keys.series))}"
+            "negative, and its standard error is not defined (NaN). The "
+            "standard error of the total of a group leaves out the origin "
+            "periods at zero, and is not defined (NaN) if a latest value is "
+            f"negative:{describe_rows(not_positive.sort(keys.series))}"
         )
         warnings.warn(msg, UserWarning, stacklevel=3)
 

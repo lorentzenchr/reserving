@@ -109,8 +109,9 @@ print(zero.factors_.filter(pl.col("dev") == 2).select("dev", "n_links", "f", "si
 - **A value below zero is refused** as the start of a link, unless the link is
   excluded or the factor of its lag is [given](#set-factors-by-judgement).
 - **A latest value of zero stays zero.** Chain ladder develops by multiplication,
-  so no factor helps an origin period that has no claims yet. `fit` warns, and
-  the standard error of this origin period and of the total of its group is NaN.
+  so no factor helps an origin period that has no claims yet. `fit` warns. The
+  standard error of this origin period is NaN, and the standard error of the
+  total leaves it out, so it is too low.
 
 ## Set factors by judgement
 

@@ -1286,7 +1286,16 @@ def test_latest_value_that_is_not_positive(taylor_ashe, latest):
         rel_tol=RTOL,
     )
     total = cl.predict_ultimate(total=True, return_std=True)
-    assert all(np.isnan(total[column].item()) for column in STD)
+    if latest == 0:
+        # The total leaves the origin period out, and the warning says so.
+        assert "leaves out the origin periods at zero" in str(record[0].message)
+        older = X.with_columns(claims=y).filter(pl.col("origin") < 10)
+        expected = (
+            ChainLadder().fit(*xy(older)).predict_ultimate(total=True, return_std=True)
+        )
+        assert_frame_equal(total, expected, rel_tol=RTOL)
+    else:
+        assert all(np.isnan(total[column].item()) for column in STD)
     assert np.isfinite(cl.predict_ultimate(total=True)["reserve"].item())
     cells = pl.DataFrame({"origin": [9, 10, 10], "dev": [5, 1, 3]})
     std = cl.predict(cells, return_std=True)[1]
@@ -1297,6 +1306,44 @@ def test_latest_value_that_is_not_positive(taylor_ashe, latest):
     for column in STD:
         assert development.filter(origin=10, observed=False)[column].is_nan().all()
         assert not development.filter(pl.col("origin") < 10)[column].is_nan().any()
+
+
+@pytest.mark.parametrize("alpha", [0, 1, 2, 3])
+def test_total_std_leaves_out_origin_periods_at_zero(taylor_ashe, alpha):
+    """The total is the one of the triangle without these origin periods."""
+    X, y = taylor_ashe
+    df = X.with_columns(claims=y)
+    is_cell = (pl.col("origin") == 10) & (pl.col("dev") == 1)
+    older = df.filter(pl.col("origin") < 10)
+    variants = stack(
+        fine=df,
+        zero=df.with_columns(claims=pl.when(is_cell).then(0.0).otherwise("claims")),
+        negative=df.with_columns(
+            claims=pl.when(is_cell).then(-1.0).otherwise("claims")
+        ),
+        older=older,
+    )
+    with pytest.warns(UserWarning, match="latest observed value of 2 origin"):
+        cl = ChainLadder(alpha=alpha, group_by="lob").fit(*xy(variants))
+    totals = cl.predict_ultimate(total=True, return_std=True)
+    rows = {row["lob"]: row for row in totals.iter_rows(named=True)}
+    for column in ("ultimate", *STD):
+        assert_allclose(rows["zero"][column], rows["older"][column], rtol=RTOL)
+        assert rows["zero"][column] > 0
+        assert np.isnan(rows["negative"][column]) == (column != "ultimate")
+    assert rows["fine"]["std"] > rows["zero"]["std"]
+    # The standard error of the origin period itself stays undefined.
+    ultimates = cl.predict_ultimate(return_std=True).filter(origin=10)
+    assert ultimates["std"].is_nan().to_list() == [False, True, True]
+
+    # A triangle whose origin periods with future cells are all at zero.
+    young = pl.DataFrame(
+        {"origin": [1, 1, 2], "dev": [1, 2, 1], "claims": [2.0, 3.0, 0.0]}
+    )
+    with pytest.warns(UserWarning, match="latest observed value of 1 origin"):
+        cl = ChainLadder(alpha=alpha).fit(*xy(young))
+    total = cl.predict_ultimate(total=True, return_std=True).row(0, named=True)
+    assert (total["ultimate"], total["std"]) == (3.0, 0.0)
 
 
 def test_no_warning_for_a_fully_developed_origin_that_is_not_positive(taylor_ashe):

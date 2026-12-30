@@ -319,8 +319,10 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             - `reserve`: `ultimate` minus `latest`,
             - `std`: standard error of prediction, only if `return_std` is True.
               It is NaN where the latest observed value of an origin period
-              with future cells is not positive, also for the total of its
-              group: the variance of the model is not defined there.
+              with future cells is not positive: the variance of the model
+              says nothing about it. The total of a group leaves out the
+              origin periods with a latest value of zero, and is NaN if a
+              latest value is negative.
             - `std_process`: the part of `std` that is due to the random
               variation of the future claims around their expected value
               (process error). Only if `return_std` is True.

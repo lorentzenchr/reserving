@@ -1003,8 +1003,12 @@ in one polars query for all groups. All output frames carry the group columns.
   groups beforehand, with `n_factors` of 0;
 - a latest value that is zero or negative: warning in `fit`. Chain ladder
   develops it by multiplication, so the ultimate is zero or negative. Its
-  standard error is NaN, also in the total of its group, because the variance of
-  the model is not defined there;
+  standard error is NaN, because the variance of the model says nothing about
+  it. The standard error of the total of a group leaves out the origin periods
+  at zero, as their ultimate adds nothing to the total either. A NaN there
+  would deny the total to every triangle with a young origin period without
+  claims. Below zero, the total stays NaN. A parameter can later offer other
+  choices;
 - key columns of `X` at prediction time, or of `factors`, with another type
   than in the training data: converted only between integer types and between
   string types, an error otherwise. A group 1.7 is not the group 1;
