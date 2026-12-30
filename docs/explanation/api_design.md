@@ -1,7 +1,7 @@
 # API design
 
-**Status:** the decisions of this document are implemented in version 0.1,
-see [§22] for what exists and what does not yet. Items marked *proposed* are
+**Status:** the decisions of this document are implemented in versions 0.1
+and 0.2, see [§22] for what exists and what does not yet. Items marked *proposed* are
 designed but not built, items marked *open* still need a decision, see [§20].
 
 This document records the API design of `reserving`, the alternatives that were
@@ -52,6 +52,7 @@ considered, and why they were rejected.
 | Hyperparameter search | `GridSearchCV` plus a diagonal splitter and a scorer factory | decided | [§11] |
 | Other one-step models | Separate estimator on a shared base, after chain ladder | *open* | [§12] |
 | Other exposure measures | Exposure is a column of `X`; shared internals take it from the start | proposed | [§13] |
+| Methods with a prior | `BornhuetterFerguson` wraps the estimator of the pattern; the prior is a frame or a parameter object | decided; standard errors and selection of results *open* | [§13] |
 | Several measures | Independent measures through `group_by`; frequency-severity as two steps linked by the exposure | decided; meta-estimator proposed | [§14] |
 | Diagnostics | Frames first, plots as thin optional layer | proposed | [§15] |
 | Persistence | Fitted state is only scalars, strings and frames; format chosen later | *open* | [§16] |
@@ -667,8 +668,59 @@ value as the only caller. A public estimator for known exposures (working name
 `ExposureMethod`) follows on the same base class as `ChainLadder`, without a
 redesign.
 
-Bornhuetter-Ferguson and Cape Cod combine a development pattern with an
-exposure-based prior. They build on `factors_` and on this section.
+### 13.1 Methods with a prior
+
+Bornhuetter-Ferguson takes the level of an origin period from a prior $\mu_i$
+and only the development pattern from the triangle. With the share developed
+$z_i$ that follows from the factors, the ultimate is
+$C_{i,\text{latest}} + (1 - z_i) \mu_i$. In practice, the pattern is that of a
+chain ladder model that is calibrated anyway, and the method is one of several
+candidates per origin period.
+
+| Option | Pro | Con |
+|---|---|---|
+| Sibling class with the parameters of `ChainLadder` plus a prior | Flat parameters | The pattern is specified and fitted twice and can drift apart; every further pattern estimator needs a twin |
+| **Meta-estimator** `BornhuetterFerguson(estimator, prior=...)` | The calibration is stated once; one fit gives both predictions; any estimator with `factors_` can be wrapped | Nested parameters such as `estimator__last_n` |
+| Prior as argument of `predict_ultimate` | No new class | No place for the audit trail, for Cape Cod or for standard errors; no backtest |
+
+**Decisions:**
+
+- **Meta-estimator.** `fit` fits a copy of the wrapped estimator and passes
+  `sample_weight` on. The copy is the attribute `estimator_`. The key columns
+  are those of the wrapped estimator.
+- **One parameter `prior` in three forms:** a frame per origin period, like
+  `factors`, or the parameter objects `LossRatio` (exposure times a given loss
+  ratio) and `CapeCod` (exposure times an estimated loss ratio). The exposure is
+  a column of `X` with one value per origin period. `prior_` is the audit trail.
+- **Benktander is the parameter `n_iter`,** not a class: it is the same formula
+  applied twice.
+- **No prior, no prediction.** Origin periods without a prior are left out, and
+  the total and the cash flow of their triangle raise. A fallback to chain
+  ladder would hide a prior that is missing by mistake, and it would be a
+  second way to select results.
+- **The wrapped estimator has a small contract:** its key columns, `latest_`,
+  `cells_`, its development pattern, and a fit without the warnings about its
+  own projection. These are methods of the base class.
+- **`fit` always fits a copy of the wrapped estimator.** A fitted one is not
+  reused, also not as a `FrozenEstimator` of scikit-learn: a backtest truncates
+  the triangle, and a frozen pattern would bring the factors of the diagonals
+  under test into every split. A pattern is fixed on purpose with `factors`.
+- **The level comes from outside, the pattern from the model.** All methods of
+  this kind share one projection, which spreads a given amount over the future
+  lags. It also serves a selected ultimate.
+
+*Open:*
+
+- **Standard errors.** Mack (2008) needs a prior for every origin period, its
+  standard error by judgement, and estimates the pattern differently.
+- **Selection of results.** The ultimate per origin period is chosen among
+  methods and among paid and incurred claims, or as a weighted mean of them.
+  Proposed: a frame of weights per origin period and method, and an estimator
+  that develops the selected ultimates with a given pattern.
+- **Valuation during the year.** With annual origin periods and shorter lags,
+  the prediction of the current year is a forecast of the full year (Dahms,
+  2018). Proposed: a step after the selection that splits it into the claims
+  that have occurred and the rest of the year, given the earned share.
 
 ## 14. Several measures
 
@@ -1052,6 +1104,8 @@ diagonal cannot see.
 6. **Plotting library and plot API**, see [§15].
 7. **Persistence format** and its version, see [§16].
 8. **A parameter for the expected last lag**, see [§18].
+9. **Standard errors of Bornhuetter-Ferguson, selection of results and the
+   split of the current origin period**, see [§13].
 
 ## 21. Out of scope for now
 
@@ -1076,6 +1130,10 @@ Version 0.1 implements:
 | [§12]–[§14] | Several measures through `group_by`; frequency-severity variant B by hand | `LinkRatioRegressor`, `ExposureMethod`, `FrequencySeverity` |
 | [§15], [§16] | `links_` with standardised residuals; pickle | Diagnostic functions and plots; a persistence format |
 
+Version 0.2 adds `BornhuetterFerguson` with the priors `LossRatio` and
+`CapeCod` ([§13]), cumulative claims of zero in `ChainLadder`, and two more
+data sets, one of them with premium and prior.
+
 The code is laid out for the extensions:
 
 - `_factors.py` estimates rates per exposure and knows nothing about chain
@@ -1086,11 +1144,16 @@ The code is laid out for the extensions:
   latest cells ([§12]).
 - `_pattern.py` holds the steps smooth, override and tail as functions of the
   frame of factors.
+- `_projection.py` holds the two projections: the recursion of chain ladder
+  with its standard errors, and the direct one for a level from outside the
+  triangle ([§13]).
 
 ## References
 
 - Balona, C., Richman, R. (2020). The actuary and IBNR techniques: a machine
   learning approach. SSRN working paper.
+- Dahms, R. (2018). Chain-ladder method and midyear loss reserving. *ASTIN
+  Bulletin* 48(1), 3-24.
 - Delong, Ł., Lindholm, M., Wüthrich, M. V. (2022). Collective reserving using
   individual claims data. *Scandinavian Actuarial Journal* 2022(1), 1-28.
 - England, P. D., Verrall, R. J. (2006). Predictive distributions of outstanding
@@ -1101,6 +1164,8 @@ The code is laid out for the extensions:
   ladder reserve estimates. *ASTIN Bulletin* 23(2), 213-225.
 - Mack, T. (1999). The standard error of chain ladder reserve estimates: recursive
   calculation and inclusion of a tail factor. *ASTIN Bulletin* 29(2), 361-366.
+- Mack, T. (2008). The prediction error of Bornhuetter/Ferguson. *ASTIN Bulletin*
+  38(1), 87-103.
 - Martínez-Miranda, M. D., Nielsen, J. P., Verrall, R. (2012). Double chain
   ladder. *ASTIN Bulletin* 42(1), 59-76.
 - Richman, R., Wüthrich, M. V. (2026). One-shot individual claims reserving.

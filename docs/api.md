@@ -12,6 +12,24 @@ Everything listed here is imported from the top level, e.g.
       inherited_members: true
       members: [fit, predict, predict_development, predict_ultimate, predict_cashflow]
 
+::: reserving.BornhuetterFerguson
+    options:
+      heading_level: 3
+      inherited_members: true
+      members: [fit, predict, predict_development, predict_ultimate, predict_cashflow]
+
+## Priors
+
+::: reserving.LossRatio
+    options:
+      heading_level: 3
+      members: false
+
+::: reserving.CapeCod
+    options:
+      heading_level: 3
+      members: false
+
 ## Smoothing and tail
 
 ::: reserving.WhittakerHenderson
@@ -80,5 +98,9 @@ Everything listed here is imported from the top level, e.g.
       heading_level: 3
 
 ::: reserving.datasets.load_raa
+    options:
+      heading_level: 3
+
+::: reserving.datasets.load_wuthrich_merz
     options:
       heading_level: 3

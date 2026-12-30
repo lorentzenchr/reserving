@@ -7,11 +7,13 @@ from importlib import resources
 import polars as pl
 
 
-def _load(filename: str) -> pl.DataFrame:
+def _load(filename: str, *, per_origin: tuple[str, ...] = ()) -> pl.DataFrame:
+    """Read a data set with the columns origin, dev, claims and `per_origin`."""
     path = resources.files("reserving.datasets") / "data" / filename
+    schema = {"origin": pl.Int64, "dev": pl.Int64, "claims": pl.Float64}
     with path.open("rb") as file:
         return pl.read_csv(
-            file, schema={"origin": pl.Int64, "dev": pl.Int64, "claims": pl.Float64}
+            file, schema={**schema, **dict.fromkeys(per_origin, pl.Float64)}
         )
 
 
@@ -134,3 +136,48 @@ def load_raa() -> pl.DataFrame:
     └────────┴─────┴────────┘
     """
     return _load("raa.csv")
+
+
+def load_wuthrich_merz() -> pl.DataFrame:
+    """Load the run-off triangle of Wüthrich and Merz (2008) with premium and prior.
+
+    This is the running example of the book of Wüthrich and Merz (2008),
+    Table 2.2, a triangle of cumulative payments with 10 accident years and 10
+    development years. Unlike the other data sets, it comes with what the
+    methods beyond chain ladder need: a prior estimate of the ultimate claims
+    per accident year (Table 2.4) for Bornhuetter-Ferguson, and the premium
+    per accident year (Table 4.3) for Cape Cod.
+
+    Accident years and development years are counted from 0 to 9 as in the
+    book, so that results compare directly with its tables. The other data
+    sets start with development lag 1.
+
+    Returns
+    -------
+    polars.DataFrame
+        Long frame with the columns `origin` (0 to 9), `dev` (development lag,
+        0 to 9), `claims` (cumulative claims) and, with the same value in all
+        rows of an origin period, `premium` and `prior` (prior estimate of the
+        ultimate claims).
+
+    References
+    ----------
+    Wüthrich, M. V., Merz, M. (2008). Stochastic claims reserving methods in
+    insurance. Wiley.
+
+    Examples
+    --------
+    >>> from reserving.datasets import load_wuthrich_merz
+    >>> load_wuthrich_merz().head(3)
+    shape: (3, 5)
+    ┌────────┬─────┬─────────────┬─────────────┬─────────────┐
+    │ origin ┆ dev ┆ claims      ┆ premium     ┆ prior       │
+    │ ---    ┆ --- ┆ ---         ┆ ---         ┆ ---         │
+    │ i64    ┆ i64 ┆ f64         ┆ f64         ┆ f64         │
+    ╞════════╪═════╪═════════════╪═════════════╪═════════════╡
+    │ 0      ┆ 0   ┆ 5.946975e6  ┆ 1.5473558e7 ┆ 1.1653101e7 │
+    │ 0      ┆ 1   ┆ 9.668212e6  ┆ 1.5473558e7 ┆ 1.1653101e7 │
+    │ 0      ┆ 2   ┆ 1.0563929e7 ┆ 1.5473558e7 ┆ 1.1653101e7 │
+    └────────┴─────┴─────────────┴─────────────┴─────────────┘
+    """
+    return _load("wuthrich_merz.csv", per_origin=("premium", "prior"))

@@ -15,6 +15,7 @@ RESERVED_NAMES = frozenset(
     {
         "calendar",
         "cumulative",
+        "developed",
         "expected_dev",
         "exposure",
         "f",
@@ -29,6 +30,7 @@ RESERVED_NAMES = frozenset(
         "latest",
         "latest_dev",
         "link_ratio",
+        "loss_ratio",
         "n_cells",
         "n_duplicates",
         "n_factors",
@@ -41,6 +43,7 @@ RESERVED_NAMES = frozenset(
         "n_short_origins",
         "observed",
         "previous",
+        "prior",
         "rate",
         "reserve",
         "residual",

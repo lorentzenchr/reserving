@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from typing import Literal, overload
+from typing import Literal, Self, overload
 
 import numpy as np
 import polars as pl
@@ -39,10 +39,23 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
     - the projection from the latest observed cell for a later cell.
 
     This class implements the input validation, the storage of the training
-    cells and all `predict` methods. Subclasses implement `fit` and `_project`
-    and have the parameters `origin`, `dev`, `group_by` and `origin_length`.
+    cells and all `predict` methods. Subclasses implement `fit` and `_project`.
+    They either have the parameters `origin`, `dev`, `group_by` and
+    `origin_length`, or they override `_keys` and `_origin_length`, as an
+    estimator does that wraps another one.
 
-    Attributes set by `_store_cells` in `fit`:
+    An estimator may predict only some of the origin periods of the training
+    data, see `_predicted`. The methods that return one row per origin period
+    or per cell then leave the others out, and the methods that sum over the
+    origin periods raise. A `predict` method therefore takes the origin periods
+    from `_predicted`, the future cells from `_projection`, and calls
+    `_check_predicted` before it sums over origin periods.
+
+    An estimator of a development pattern, which another estimator can wrap,
+    also implements `_pattern` and, if `fit` warns about its own projection,
+    `_fit_pattern`.
+
+    Attributes that `fit` has to set, e.g. with `_store_cells`:
 
     - `cells_`: the training cells with the key columns and `value`, in
       Float64 or, for a decimal `y`, in the dtype of `y`,
@@ -70,11 +83,99 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         """Project the latest observed cells to the end of development."""
 
     # ------------------------------------------------------------------
-    # Helpers for fit
+    # May be overridden by subclasses
     # ------------------------------------------------------------------
     def _keys(self) -> Keys:
+        """Names of the key columns."""
         return make_keys(self.origin, self.dev, self.group_by)
 
+    def _origin_length(self) -> int:
+        """Number of development periods per origin period."""
+        return self.origin_length
+
+    def _predicted(self) -> pl.DataFrame:
+        """The rows of `latest_` of the origin periods that are predicted."""
+        return self.latest_
+
+    def _check_predicted(self, series: pl.DataFrame | None = None) -> None:
+        """Raise if origin periods are needed that are not predicted.
+
+        Parameters
+        ----------
+        series : polars.DataFrame or None
+            Origin periods of the training data that are needed, with the
+            group columns and the origin column. None means all.
+        """
+
+    def _check_complete(
+        self,
+        cells: pl.DataFrame,
+        *,
+        return_std: bool,
+        requested: pl.DataFrame | None = None,
+    ) -> None:
+        """Raise if projected cells lack a value or a requested standard error.
+
+        Parameters
+        ----------
+        cells : polars.DataFrame
+            Cells of the `Projection` of `_project`.
+        return_std : bool
+            Whether the standard errors are needed as well.
+        requested : polars.DataFrame or None
+            Frame with the key columns of the cells that are needed. None
+            means all cells.
+        """
+        check_complete(cells, self._keys(), return_std=return_std, requested=requested)
+
+    def _pattern(self) -> pl.DataFrame:
+        """The development pattern of the fitted estimator.
+
+        Returns
+        -------
+        polars.DataFrame
+            One row per group and development lag with the group columns, the
+            lag column and the final factor `f`, as `project` takes them.
+        """
+        msg = (
+            f"{type(self).__name__} has no development factors that another "
+            "estimator can use. ChainLadder has them."
+        )
+        raise TypeError(msg)
+
+    def _fit_pattern(
+        self, X: pl.DataFrame, y: ArrayLike, sample_weight: ArrayLike | None
+    ) -> Self:
+        """Fit as `fit` does, without the warnings about the own projection.
+
+        An estimator that wraps this one and projects in another way calls
+        this method. What `fit` warns about the pattern is still warned.
+        """
+        return self.fit(X, y, sample_weight=sample_weight)
+
+    def _projection(
+        self, *, return_std: bool, requested: pl.DataFrame | None = None
+    ) -> Projection:
+        """The projection, checked for the cells that are needed.
+
+        Parameters
+        ----------
+        return_std : bool
+            Whether the standard errors are needed as well.
+        requested : polars.DataFrame or None
+            Frame with the key columns of the cells that are needed. None
+            means all cells. A missing factor elsewhere, e.g. in another
+            group, does not matter then.
+        """
+        projection = self._project(return_std=return_std)
+        self._check_complete(
+            projection.cells, return_std=return_std, requested=requested
+        )
+        return projection
+
+    # ------------------------------------------------------------------
+    # Helpers for fit
+    # ------------------------------------------------------------------
     def _check_origin_length(self) -> None:
         check_origin_length(self.origin_length)
 
@@ -96,7 +197,7 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             msg = "X has no rows."
             raise ValueError(msg)
         check_cells(X, keys)
-        check_diagonals(X, keys, origin_length=self.origin_length)
+        check_diagonals(X, keys, origin_length=self._origin_length())
         value = as_float_series(y, name="y", length=X.height)
         if sample_weight is None:
             weight = pl.Series("weight", np.ones(X.height))
@@ -135,7 +236,7 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         """Calendar position of a cell, zero-based at the first lag."""
         keys = self._keys()
         first_dev = to_int(self.cells_[keys.dev].min())
-        return calendar_position(keys, self.origin_length) - first_dev
+        return calendar_position(keys, self._origin_length()) - first_dev
 
     # ------------------------------------------------------------------
     # Prediction
@@ -190,6 +291,8 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             origin period, or beyond the end of development, or a development
             factor that it needs is missing. Cells that are not asked for do not
             matter.
+        NotImplementedError
+            If `return_std` is True and the estimator has no standard errors.
         """
         check_is_fitted(self)
         check_bool(return_std, "return_std")
@@ -211,11 +314,10 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
                 f"start from:{describe_rows(unknown)}"
             )
             raise ValueError(msg)
+        self._check_predicted(query.select(keys.series).unique())
 
-        projection = self._project(return_std=return_std).cells
-        # Only the requested cells have to be predictable. A missing factor
-        # elsewhere, e.g. in another group, does not matter.
-        check_complete(projection, keys, return_std=return_std, requested=query)
+        # Only the requested cells have to be predictable.
+        projection = self._projection(return_std=return_std, requested=query).cells
         result = join(query, self.cells_, on=keys.cell)
         result = join(result, projection, on=keys.cell).with_columns(
             cumulative=pl.coalesce("value", "cumulative")
@@ -250,7 +352,8 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         Returns
         -------
         polars.DataFrame
-            One row per cell, sorted by the key columns, with the columns
+            One row per cell of the origin periods that the estimator
+            predicts, sorted by the key columns, with the columns
 
             - the key columns,
             - `calendar`: calendar position of the cell in development periods.
@@ -270,15 +373,18 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         ------
         ValueError
             If a development factor is missing that a future cell needs.
+        NotImplementedError
+            If `return_std` is True and the estimator has no standard errors.
         """
         check_is_fitted(self)
         check_bool(return_std, "return_std")
         keys = self._keys()
-        projection = self._project(return_std=return_std).cells
-        check_complete(projection, keys, return_std=return_std)
-        observed = self.cells_.select(
-            *keys.cell, cumulative=pl.col("value").cast(pl.Float64)
-        ).with_columns(observed=pl.lit(value=True))
+        projection = self._projection(return_std=return_std).cells
+        observed = (
+            self.cells_.join(self._predicted(), on=keys.series, how="semi")
+            .select(*keys.cell, cumulative=pl.col("value").cast(pl.Float64))
+            .with_columns(observed=pl.lit(value=True))
+        )
         if return_std:
             observed = observed.with_columns(pl.lit(0.0).alias(c) for c in STD_COLUMNS)
         future = projection.with_columns(observed=pl.lit(value=False))
@@ -348,21 +454,27 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         Raises
         ------
         ValueError
-            If a development factor is missing that a future cell needs.
+            If a development factor is missing that a future cell needs. With
+            `total`, also if the estimator does not predict all origin periods
+            of a group, see
+            [`BornhuetterFerguson`][reserving.BornhuetterFerguson].
+        NotImplementedError
+            If `return_std` is True and the estimator has no standard errors.
         """
         check_is_fitted(self)
         check_bool(total, "total")
         check_bool(return_std, "return_std")
         keys = self._keys()
-        projection = self._project(return_std=return_std)
-        check_complete(projection.cells, keys, return_std=return_std)
+        if total:
+            self._check_predicted()
+        projection = self._projection(return_std=return_std)
         last_cells = (
             projection.cells.sort(keys.cell)
             .group_by(keys.series, maintain_order=True)
             .agg(pl.all().exclude(keys.dev).last())
         )
         per_origin = (
-            join(self.latest_, last_cells, on=keys.series)
+            join(self._predicted(), last_cells, on=keys.series)
             .with_columns(ultimate=pl.coalesce("cumulative", "latest"))
             .with_columns(reserve=pl.col("ultimate") - pl.col("latest"))
             .sort(keys.series)
@@ -404,6 +516,13 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
               `predict_development`,
             - `incremental`: predicted increment of the cumulative claims.
 
+        Raises
+        ------
+        ValueError
+            If a development factor is missing that a future cell needs, or if
+            the estimator does not predict all origin periods of a group, see
+            [`BornhuetterFerguson`][reserving.BornhuetterFerguson].
+
         Notes
         -----
         A tail factor is one development step. Its increment is therefore
@@ -412,6 +531,7 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         """
         check_is_fitted(self)
         keys = self._keys()
+        self._check_predicted()
         future = self.predict_development().filter(~pl.col("observed"))
         by = [*keys.groups, "calendar"]
         return future.group_by(by).agg(pl.col("incremental").sum()).sort(by)

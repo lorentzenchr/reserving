@@ -110,7 +110,8 @@ def apply_smoother(
             if len(noted) > 1
             else ""
         )
-        warnings.warn(f"{message}{where}{more}", UserWarning, stacklevel=3)
+        # Called by the method that fits the pattern, which fit calls.
+        warnings.warn(f"{message}{where}{more}", UserWarning, stacklevel=4)
     factors = factors.with_columns(
         f_smooth=pl.Series(smoothed, dtype=pl.Float64).fill_nan(None)
     ).with_columns(

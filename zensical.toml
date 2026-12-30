@@ -20,6 +20,7 @@ nav = [
     { "Prepare and check a triangle" = "how_to/triangles.md" },
     { "Control the development factors" = "how_to/factors.md" },
     { "Smooth the factors and add a tail" = "how_to/smoothing_and_tail.md" },
+    { "Use a prior: Bornhuetter-Ferguson, Benktander and Cape Cod" = "how_to/bornhuetter_ferguson.md" },
     { "Fit many triangles at once" = "how_to/groups.md" },
     { "Combine claim numbers and average claim sizes" = "how_to/frequency_severity.md" },
     { "Select a model by backtesting" = "how_to/model_selection.md" },
@@ -27,6 +28,7 @@ nav = [
   ] },
   { "Explanation" = [
     { "Chain ladder and the standard errors of Mack" = "explanation/chain_ladder.md" },
+    { "Bornhuetter-Ferguson, Benktander and Cape Cod" = "explanation/bornhuetter_ferguson.md" },
     { "What smoothing can and cannot do" = "explanation/smoothing.md" },
     { "Design of the API" = "explanation/api_design.md" },
   ] },

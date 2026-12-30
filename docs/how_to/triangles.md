@@ -63,7 +63,8 @@ first lag from the data.
 - **This documentation and the data sets of the package start at 1.** Lag 1 is
   the first development period of an origin period, lag 2 the second, and so
   on. If origin and development periods have the same length, lag 1 is the
-  state at the end of the origin period.
+  state at the end of the origin period. The exception is
+  `load_wuthrich_merz`, which starts at 0 like the book it is taken from.
 - **Any other start works as well**, e.g. 0, or a later lag if the first
   periods are not available. Only two things matter: the lags of an origin
   period are consecutive, and the same lag means the same age for all origin

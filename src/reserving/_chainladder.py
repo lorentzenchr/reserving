@@ -162,6 +162,7 @@ class ChainLadder(BaseDevelopmentEstimator):
 
     See Also
     --------
+    BornhuetterFerguson : Uses the development pattern with a prior.
     WhittakerHenderson : Smoother of development factors.
     Tail : Tail factor with its uncertainty.
     DiagonalSplit : Cross-validation splitter for triangles.
@@ -364,6 +365,15 @@ class ChainLadder(BaseDevelopmentEstimator):
             Also if the smoother replaces factors that it could not use, see
             [`ExponentialDecay`][reserving.ExponentialDecay].
         """
+        self._fit_pattern(X, y, sample_weight)
+        self._warn_if_latest_is_not_positive()
+        return self
+
+    def _fit_pattern(
+        self, X: pl.DataFrame, y: ArrayLike, sample_weight: ArrayLike | None
+    ) -> Self:
+        # Everything but the warning about latest values that chain ladder
+        # cannot develop. It does not concern a wrapper that adds to them.
         keys = self._keys()
         alpha, tail = self._check_params()
         cells = self._check_input(X, y, sample_weight)
@@ -429,7 +439,6 @@ class ChainLadder(BaseDevelopmentEstimator):
         )
         self._store_cells(cells, X, y)
         self._warn_if_links_start_from_zero(links, rates, overrides, alpha)
-        self._warn_if_latest_is_not_positive()
         return self
 
     def _check_params(self) -> tuple[float, Tail | None]:
@@ -545,7 +554,8 @@ class ChainLadder(BaseDevelopmentEstimator):
                 "value. Give it with the parameter factors:"
                 f"{describe_rows(without_factor)}"
             )
-        warnings.warn(msg, UserWarning, stacklevel=3)
+        # Called by _fit_pattern, which fit calls.
+        warnings.warn(msg, UserWarning, stacklevel=4)
 
     def _warn_if_latest_is_not_positive(self) -> None:
         """Warn about origin periods that are developed from zero or below.
@@ -573,6 +583,9 @@ class ChainLadder(BaseDevelopmentEstimator):
             f"negative:{describe_rows(not_positive.sort(keys.series))}"
         )
         warnings.warn(msg, UserWarning, stacklevel=3)
+
+    def _pattern(self) -> pl.DataFrame:
+        return self.factors_.select(*self._keys().lag, "f")
 
     def _project(self, *, return_std: bool) -> Projection:
         keys = self._keys()

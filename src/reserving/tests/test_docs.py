@@ -36,11 +36,12 @@ def test_readme_example_runs():
         path.read_text(encoding="utf-8"),
         re.DOTALL | re.MULTILINE,
     )
-    assert len(blocks) == 2
+    assert len(blocks) == 3
     namespace = {}
     for block in blocks:
         exec(compile(block, str(path), "exec"), namespace)  # noqa: S102
     assert namespace["cl"].get_params()["last_n"] == 5
+    assert namespace["bf"].predict_ultimate().height == 10
 
 
 def test_pages_with_code_are_found():

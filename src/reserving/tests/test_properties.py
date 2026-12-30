@@ -5,12 +5,12 @@ import warnings
 import numpy as np
 import polars as pl
 import pytest
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from numpy.testing import assert_allclose
 from polars.testing import assert_frame_equal
 
-from reserving import ChainLadder, Tail, triangle_summary
+from reserving import BornhuetterFerguson, ChainLadder, Tail, triangle_summary
 
 from ._helpers import (
     STD,
@@ -351,3 +351,93 @@ def _check_against_the_reference(df, alpha):
     else:
         with pytest.raises(ValueError, match="needs"):
             cl.predict_ultimate(return_std=True)
+
+
+# ----------------------------------------------------------------------------
+# Bornhuetter-Ferguson
+# ----------------------------------------------------------------------------
+@settings(max_examples=200, deadline=None)
+@given(
+    df=ragged_triangles(zeros=True),
+    n_iter=st.sampled_from([1, 2, 3]),
+    tail=st.sampled_from([None, 1.1]),
+    every=st.sampled_from([1, 1, 2, 3]),
+)
+def test_bornhuetter_ferguson_against_plain_loops(df, n_iter, tail, every):
+    """Share developed and ultimates agree with plain loops over the factors.
+
+    Where a factor is missing after the latest lag of an origin period, the
+    share developed is not defined and its prediction is refused. This does
+    not depend on which origin periods have a prior: here every one, every
+    second or every third.
+    """
+    X, y, weight = df.select("lob", "origin", "dev"), df["claims"], df["weight"]
+    summary = triangle_summary(df, group_by="lob", value="claims", weight="weight")
+    assume((summary["n_factors"] > 0).all())
+    prior = (
+        df.select("lob", "origin")
+        .unique()
+        .with_columns(prior=1000.0 + 10.0 * (pl.col("origin") % 7))
+        .filter(pl.col("origin") % every == 0)
+    )
+    assume(prior.height > 0)
+    bf = BornhuetterFerguson(
+        ChainLadder(group_by="lob", tail=tail), prior=prior, n_iter=n_iter
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "[0-9]+ link.s. start from a value of zero")
+        bf.fit(X, y, sample_weight=weight)
+
+    with_factor = bf.estimator_.factors_.filter(pl.col("f").is_not_null())
+    factors = {
+        (lob, dev): f for lob, dev, f in with_factor.select("lob", "dev", "f").rows()
+    }
+    end = {lob: dev for lob, dev in df.group_by("lob").agg(pl.col("dev").max()).rows()}
+    for lob, dev in factors:
+        end[lob] = max(end[lob], dev)
+    priors = {(lob, origin): value for lob, origin, value in prior.rows()}
+
+    expected = []
+    for lob, origin, latest_dev, latest in bf.latest_.rows():
+        later = [factors.get((lob, dev)) for dev in range(latest_dev + 1, end[lob] + 1)]
+        if any(f is None for f in later):
+            expected.append((lob, origin, end[lob], None, None))
+            continue
+        developed = 1.0 / float(np.prod(later))
+        level = priors.get((lob, origin), np.nan)
+        for _ in range(n_iter - 1):
+            level = latest + (1 - developed) * level
+        ultimate = latest + (1 - developed) * level
+        expected.append((lob, origin, end[lob], developed, ultimate))
+
+    assert bf.prior_.select("lob", "origin").rows() == [row[:2] for row in expected]
+    tolerance = {"rtol": 1e-9, "atol": 1e-9 * df["claims"].max()}
+    for (lob, origin, last, developed, ultimate), actual in zip(
+        expected, bf.prior_["developed"], strict=True
+    ):
+        cell = pl.DataFrame(
+            {"lob": [lob], "origin": [origin], "dev": [last]},
+            schema=X.select("lob", "origin", "dev").schema,
+        )
+        if developed is None:
+            assert actual is None
+        else:
+            assert_allclose(actual, developed, rtol=1e-9)
+        if (lob, origin) not in priors:
+            with pytest.raises(ValueError, match="origin periods without a prior"):
+                bf.predict(cell)
+        elif developed is None:
+            with pytest.raises(ValueError, match="needs a positive development fact"):
+                bf.predict(cell)
+        else:
+            assert_allclose(bf.predict(cell), ultimate, **tolerance)
+    if every == 1 and all(row[3] is not None for row in expected):
+        result = bf.predict_ultimate()
+        assert_allclose(result["ultimate"], [row[4] for row in expected], **tolerance)
+        cashflow = (
+            bf.predict_cashflow().group_by("lob").agg(pl.col("incremental").sum())
+        )
+        totals = bf.predict_ultimate(total=True)
+        if cashflow.height > 0:
+            reserve = totals.join(cashflow, on="lob", how="left").fill_null(0.0)
+            assert_allclose(reserve["incremental"], reserve["reserve"], **tolerance)

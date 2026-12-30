@@ -2,22 +2,40 @@ import polars as pl
 import pytest
 
 from reserving import to_incremental, validate_triangle
-from reserving.datasets import load_mortgage, load_raa, load_taylor_ashe
+from reserving.datasets import (
+    load_mortgage,
+    load_raa,
+    load_taylor_ashe,
+    load_wuthrich_merz,
+)
 
 
 @pytest.mark.parametrize(
-    ("load", "n", "first_origin"),
-    [(load_taylor_ashe, 10, 1), (load_mortgage, 9, 1), (load_raa, 10, 1981)],
+    ("load", "n", "first_origin", "first_dev", "per_origin"),
+    [
+        (load_taylor_ashe, 10, 1, 1, []),
+        (load_mortgage, 9, 1, 1, []),
+        (load_raa, 10, 1981, 1, []),
+        (load_wuthrich_merz, 10, 0, 0, ["premium", "prior"]),
+    ],
 )
-def test_load(load, n, first_origin):
+def test_load(load, n, first_origin, first_dev, per_origin):
     """The data sets are complete triangles in the documented format."""
     df = load()
-    assert df.schema == {"origin": pl.Int64, "dev": pl.Int64, "claims": pl.Float64}
+    assert df.schema == {
+        "origin": pl.Int64,
+        "dev": pl.Int64,
+        "claims": pl.Float64,
+        **dict.fromkeys(per_origin, pl.Float64),
+    }
+    # Further columns have one value per origin period.
+    assert df.select("origin", *per_origin).unique().height == n
     assert df.height == n * (n + 1) // 2
     validate_triangle(df, value="claims")
     latest = df.group_by("origin").agg(pl.col("dev").max()).sort("origin")
     assert latest["origin"].to_list() == list(range(first_origin, first_origin + n))
-    assert (latest["origin"] - first_origin + latest["dev"] == n).all()
+    assert df["dev"].min() == first_dev
+    assert (latest["origin"] - first_origin + latest["dev"] - first_dev == n - 1).all()
     assert load().equals(df)
 
 
@@ -58,3 +76,23 @@ def test_raa_values():
     assert cells[(1989, 2)] == 3133 + 2262
     # All 55 increments of the table.
     assert increments["claims"].sum() == 160987
+
+
+def test_wuthrich_merz_values():
+    """Cells of Tables 2.2, 2.4 and 4.3 of Wüthrich and Merz (2008)."""
+    df = load_wuthrich_merz()
+    cells = {(i, j): c for i, j, c in df.select("origin", "dev", "claims").iter_rows()}
+    # Accident and development years are counted from 0, as in the book.
+    assert cells[(0, 0)] == 5946975
+    assert cells[(0, 9)] == 11148124
+    assert cells[(9, 0)] == 5675568
+    assert cells[(4, 5)] == 9786916
+    latest = df.filter(pl.col("origin") + pl.col("dev") == 9)
+    assert latest["claims"].sum() == 92741334
+    per_origin = df.select("origin", "premium", "prior").unique().sort("origin")
+    assert per_origin["prior"][0] == 11653101
+    assert per_origin["prior"][9] == 11618437
+    assert per_origin["prior"].sum() == 112270799
+    assert per_origin["premium"][0] == 15473558
+    assert per_origin["premium"][9] == 15210363
+    assert per_origin["premium"].sum() == 147473714

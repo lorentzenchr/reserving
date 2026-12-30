@@ -492,13 +492,15 @@ def _key_parameters(estimator: Any) -> dict[str, Any] | None:
     """Parameters `origin`, `dev` and `group_by` of an estimator of this package.
 
     The estimator may be wrapped by a Pipeline, a TransformedTargetRegressor or
-    a parameter search of scikit-learn. Returns None for any other estimator.
+    a parameter search of scikit-learn, and it may itself wrap the estimator
+    with these parameters, as BornhuetterFerguson does. Returns None for any
+    other estimator.
     """
     names = ("origin", "dev", "group_by")
     while True:
         if all(hasattr(estimator, name) for name in names):
             return {name: getattr(estimator, name) for name in names}
-        for attribute in ("regressor_", "best_estimator_"):
+        for attribute in ("regressor_", "best_estimator_", "estimator_"):
             if hasattr(estimator, attribute):
                 estimator = getattr(estimator, attribute)
                 break

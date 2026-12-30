@@ -8,13 +8,15 @@
 | Meta | [![Pixi](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/prefix-dev/pixi/main/assets/badge/v0.json)](https://pixi.sh) [![Hatch project](https://img.shields.io/badge/%F0%9F%A5%9A-Hatch-4051b5.svg)](https://github.com/pypa/hatch) [![linting - Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff) [![types - Mypy](https://img.shields.io/badge/types-Mypy-blue.svg)](https://github.com/python/mypy) [![License - MIT](https://img.shields.io/badge/license-MIT-9400d3.svg)](https://spdx.org/licenses/MIT.html) |
 
 Claims reserving for non-life insurance in Python: chain ladder with the standard
-errors of Mack, built on [polars](https://pola.rs) and
-[scikit-learn](https://scikit-learn.org).
+errors of Mack, Bornhuetter-Ferguson, Benktander and Cape Cod, built on
+[polars](https://pola.rs) and [scikit-learn](https://scikit-learn.org).
 
 - **Triangles are long polars frames** with one row per cell. There is no triangle
   class to learn, and many triangles are just more rows.
 - **Estimators follow scikit-learn.** `ChainLadder` has `fit` and `predict`, can be
   cloned and tuned with `GridSearchCV`, and is configured by parameters only.
+- **A calibrated model is reused.** `BornhuetterFerguson` wraps a `ChainLadder`
+  and adds a prior per origin period, so one fit gives both predictions.
 - **Every step is visible.** The fitted model shows each development factor as
   estimated, as smoothed and as finally used, with the reason for the difference.
 - **Results are reproducible.** The tests reproduce the tables of Mack (1993, 1999)
@@ -54,12 +56,29 @@ cl = rs.ChainLadder(
 )
 ```
 
+Bornhuetter-Ferguson uses the development pattern of a chain ladder model and a
+prior of the ultimate claims: a frame per origin period, a premium times a loss
+ratio, or the Cape Cod estimate.
+
+```python
+from reserving.datasets import load_wuthrich_merz
+
+df = load_wuthrich_merz()  # columns: origin, dev, claims, premium, prior
+bf = rs.BornhuetterFerguson(rs.ChainLadder(), prior=rs.CapeCod(exposure="premium"))
+bf.fit(df.select("origin", "dev", "premium"), df["claims"])
+
+bf.prior_  # premium, estimated loss ratio, prior and share developed per origin
+bf.predict_ultimate()  # Bornhuetter-Ferguson
+bf.estimator_.predict_ultimate()  # chain ladder with the same development pattern
+```
+
 Model selection by backtesting works with `GridSearchCV` of scikit-learn, see
 `rs.DiagonalSplit` and `rs.make_scorer`.
 
 ## Scope
 
-The package is young. Version 0.1 contains chain ladder and what belongs to it.
+The package is young. It contains chain ladder and what belongs to it, and
+from version 0.2 on the methods with a prior.
 
 - Standard errors are those of Mack, with their split into process and
   parameter error: they measure the uncertainty of the ultimate over the whole
@@ -68,8 +87,12 @@ The package is young. Version 0.1 contains chain ladder and what belongs to it.
   this is the total outstanding amount, for incurred claims the IBNR reserve.
 - Triangles in one frame are independent of each other. There are no totals
   across triangles and no joint models of paid and incurred claims.
-- Methods with an exposure, such as Bornhuetter-Ferguson, and the bootstrap are
-  planned, see the API design.
+- Bornhuetter-Ferguson, Benktander and Cape Cod give point predictions. Their
+  standard errors are not available yet.
+- The selection of results across methods, e.g. per origin period among chain
+  ladder and Bornhuetter-Ferguson on paid and incurred claims, is done with
+  polars for now.
+- A helper for this selection and the bootstrap are planned, see the API design.
 
 ## Documentation
 
@@ -80,9 +103,9 @@ address shows the
 the branch `main`. Both contain:
 
 - Tutorial: a first reserve, step by step.
-- How-to guides for single tasks, e.g. many triangles at once or model
+- How-to guides for single tasks, e.g. many triangles at once, a prior or model
   selection.
-- Explanation: the model, what smoothing can and cannot do, and the design of
+- Explanation: the models, what smoothing can and cannot do, and the design of
   the API with what is planned.
 - API reference and release notes.
 

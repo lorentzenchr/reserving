@@ -37,7 +37,7 @@ class Projection:
         All three are NaN if they are not defined because the latest observed
         value is not positive.
     totals : polars.DataFrame or None
-        If standard errors were requested: one row per group with the group
+        If standard errors were computed: one row per group with the group
         columns and the same three columns for the sum of all ultimates of the
         group, null as for the cells. The process errors of the origin
         periods are independent, so their variances add up. The parameter
@@ -97,30 +97,12 @@ def project(
     # The recursion is sequential in the development lag but independent across
     # origin periods and groups. It is therefore run on dense arrays of shape
     # (origin periods, lags) and (groups, lags), with one loop over the lags.
-    dev_dtype = factors.schema[keys.dev]
-    groups = _group_index(latest, factors, keys)
-    latest = _with_group_index(latest, groups, keys).sort("_group", keys.origin)
-    factors = _with_group_index(factors, groups, keys).filter(pl.col("f").is_not_null())
-    n_groups = groups.height
-
-    first_dev = to_int(latest["latest_dev"].min()) if latest.height > 0 else 0
-    factors = factors.filter(pl.col(keys.dev) > first_dev)
-
-    group = latest["_group"].to_numpy().astype(np.intp)
-    start = latest["latest_dev"].to_numpy().astype(np.int64) - first_dev
-    start_value = latest["latest"].to_numpy().astype(np.float64)
+    grid = _make_grid(latest, factors, keys)
+    factors = grid.factors
+    groups, n_groups, n_lags = grid.groups, grid.n_groups, grid.n_lags
+    group, start, start_value, end = grid.group, grid.start, grid.start_value, grid.end
+    factor_group, factor_lag, f = grid.factor_group, grid.factor_lag, grid.f
     n_series = group.shape[0]
-
-    factor_group = factors["_group"].to_numpy().astype(np.intp)
-    factor_lag = factors[keys.dev].to_numpy().astype(np.int64) - first_dev
-    # End of development of each group: the later of its last observed lag and
-    # its last lag with a factor. A lag in between may lack a factor.
-    end = np.zeros(n_groups, dtype=np.int64)
-    np.maximum.at(end, group, start)
-    np.maximum.at(end, factor_group, factor_lag)
-    n_lags = int(end.max()) + 1 if n_groups > 0 else 1
-    f = np.full((n_groups, n_lags), np.nan)
-    f[factor_group, factor_lag] = factors["f"].to_numpy()
 
     mean = np.full((n_series, n_lags), np.nan)
     if return_std:
@@ -178,15 +160,8 @@ def project(
                 total_parameter_variance,
             )
 
-    lags = np.arange(n_lags)
-    is_future = (lags[None, :] > start[:, None]) & (
-        lags[None, :] <= end[group][:, None]
-    )
-    series_index, lag_index = np.nonzero(is_future)
-    cells = latest.select(keys.series)[series_index].with_columns(
-        pl.Series(keys.dev, lag_index + first_dev).cast(dev_dtype),
-        cumulative=pl.Series(mean[series_index, lag_index]).fill_nan(None),
-    )
+    series_index, lag_index = grid.future()
+    cells = grid.cells(series_index, lag_index, mean[series_index, lag_index], keys)
     if not return_std:
         return Projection(cells=cells, totals=None)
 
@@ -208,6 +183,235 @@ def project(
         _std_columns(total_process_variance, total_parameter_variance, group_undefined)
     ).drop("_group")
     return Projection(cells=cells, totals=totals)
+
+
+def share_developed(
+    latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys
+) -> pl.DataFrame:
+    """Share of the ultimate that an origin period has developed so far.
+
+    According to the factors, the share developed at lag j is
+
+        z_j = 1 / (f_{j+1} * ... * f_end),
+
+    with the end of development as in `project`. It is 1 at the end. It may
+    exceed 1 if later factors are below 1, as for incurred claims.
+
+    Parameters
+    ----------
+    latest : polars.DataFrame
+        One row per origin period with the group columns, the origin column,
+        `latest_dev` and `latest`. The end of development of a group follows
+        from all of its origin periods, so none may be left out.
+    factors : polars.DataFrame
+        One row per group and development lag with the group columns, the lag
+        column and `f`.
+    keys : Keys
+        Names of the key columns.
+
+    Returns
+    -------
+    polars.DataFrame
+        One row per origin period with the group columns, the origin column and
+
+        - `developed`: the share at the latest observed lag. It is null if a
+          later lag has no positive factor, which leaves no share.
+        - `_missing_dev`: the first such lag, null if there is none.
+    """
+    grid = _make_grid(latest, factors, keys)
+    share = _shares(grid)[grid.group, grid.start]
+    unusable = grid.is_future() & ~(grid.f[grid.group] > 0)
+    # The first later lag without a usable factor, if there is one.
+    first = np.argmax(unusable, axis=1)
+    return grid.latest.select(keys.series).with_columns(
+        developed=pl.Series(share, dtype=pl.Float64).fill_nan(None),
+        _missing_dev=pl.when(pl.Series(unusable.any(axis=1), dtype=pl.Boolean)).then(
+            pl.Series(first + grid.first_dev).cast(grid.dev_dtype)
+        ),
+    )
+
+
+def project_direct(
+    latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys
+) -> Projection:
+    """Spread a given amount over the future lags by the development pattern.
+
+    With the share developed z_j of `share_developed`, a future cell is
+
+        C_j = latest + (z_j - z_latest) * level.
+
+    The ultimate is therefore `latest + (1 - z_latest) * level`. This is the
+    projection of the methods that take the level of an origin period from
+    outside the triangle, e.g. the prior of Bornhuetter-Ferguson. Unlike in
+    `project`, the latest value is not multiplied: the future increments do
+    not depend on it.
+
+    Parameters
+    ----------
+    latest : polars.DataFrame
+        One row per origin period with the group columns, the origin column,
+        `latest_dev`, `latest` and `_level`. As for `share_developed`, no
+        origin period of a group may be left out.
+    factors : polars.DataFrame
+        One row per group and development lag with the group columns, the lag
+        column and `f`.
+    keys : Keys
+        Names of the key columns.
+
+    Returns
+    -------
+    Projection
+        Without standard errors. `cumulative` is null for all future cells of
+        an origin period whose level is null or whose share developed is not
+        defined, see `share_developed`.
+    """
+    grid = _make_grid(latest, factors, keys)
+    share = _shares(grid)[grid.group]
+    share_start = share[np.arange(grid.group.shape[0]), grid.start]
+    level = grid.latest["_level"].cast(pl.Float64).to_numpy()
+    mean = grid.start_value[:, None] + (share - share_start[:, None]) * level[:, None]
+    series_index, lag_index = grid.future()
+    cells = grid.cells(series_index, lag_index, mean[series_index, lag_index], keys)
+    return Projection(cells=cells, totals=None)
+
+
+@dataclass(frozen=True)
+class _Grid:
+    """Origin periods and factors as dense arrays.
+
+    Lags are counted from the first latest lag of all origin periods, which
+    has the index 0.
+
+    Attributes
+    ----------
+    latest : polars.DataFrame
+        The origin periods, sorted by group and origin. All arrays over
+        origin periods are in this order.
+    groups : polars.DataFrame
+        The groups with their index in column `_group`.
+    factors : polars.DataFrame
+        The rows of the factors that have a factor and a lag after the first.
+    dev_dtype : polars.DataType
+        Type of the lag column.
+    first_dev : int
+        The lag with index 0.
+    group : ndarray of shape (n_series,)
+        Index of the group of an origin period.
+    start : ndarray of shape (n_series,)
+        Index of the latest observed lag.
+    start_value : ndarray of shape (n_series,)
+        Latest observed value.
+    end : ndarray of shape (n_groups,)
+        Index of the end of development of a group: the later of its last
+        observed lag and its last lag with a factor. A lag in between may
+        lack a factor. The last observed lag is that of the origin periods in
+        `latest`, so the grid has to be made from all of them.
+    factor_group, factor_lag : ndarray of shape (n_factors,)
+        Index of group and lag of the rows of `factors`.
+    f : ndarray of shape (n_groups, n_lags)
+        Factor of a lag, NaN if missing.
+    """
+
+    latest: pl.DataFrame
+    groups: pl.DataFrame
+    factors: pl.DataFrame
+    dev_dtype: pl.DataType
+    first_dev: int
+    group: np.ndarray
+    start: np.ndarray
+    start_value: np.ndarray
+    end: np.ndarray
+    factor_group: np.ndarray
+    factor_lag: np.ndarray
+    f: np.ndarray
+
+    @property
+    def n_groups(self) -> int:
+        return self.groups.height
+
+    @property
+    def n_lags(self) -> int:
+        return self.f.shape[1]
+
+    def is_future(self) -> np.ndarray:
+        """Whether a cell is a future one, of shape (n_series, n_lags)."""
+        lags = np.arange(self.n_lags)
+        return (lags[None, :] > self.start[:, None]) & (
+            lags[None, :] <= self.end[self.group][:, None]
+        )
+
+    def future(self) -> tuple[np.ndarray, np.ndarray]:
+        """Indices of origin period and lag of all future cells."""
+        return np.nonzero(self.is_future())
+
+    def cells(
+        self,
+        series_index: np.ndarray,
+        lag_index: np.ndarray,
+        cumulative: np.ndarray,
+        keys: Keys,
+    ) -> pl.DataFrame:
+        """Frame of cells with the key columns and `cumulative`, null for NaN."""
+        return self.latest.select(keys.series)[series_index].with_columns(
+            pl.Series(keys.dev, lag_index + self.first_dev).cast(self.dev_dtype),
+            cumulative=pl.Series(cumulative, dtype=pl.Float64).fill_nan(None),
+        )
+
+
+def _make_grid(latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys) -> _Grid:
+    dev_dtype = factors.schema[keys.dev]
+    groups = _group_index(latest, factors, keys)
+    latest = _with_group_index(latest, groups, keys).sort("_group", keys.origin)
+    factors = _with_group_index(factors, groups, keys).filter(pl.col("f").is_not_null())
+    n_groups = groups.height
+
+    first_dev = to_int(latest["latest_dev"].min()) if latest.height > 0 else 0
+    factors = factors.filter(pl.col(keys.dev) > first_dev)
+
+    group = latest["_group"].to_numpy().astype(np.intp)
+    start = latest["latest_dev"].to_numpy().astype(np.int64) - first_dev
+    start_value = latest["latest"].to_numpy().astype(np.float64)
+
+    factor_group = factors["_group"].to_numpy().astype(np.intp)
+    factor_lag = factors[keys.dev].to_numpy().astype(np.int64) - first_dev
+    end = np.zeros(n_groups, dtype=np.int64)
+    np.maximum.at(end, group, start)
+    np.maximum.at(end, factor_group, factor_lag)
+    n_lags = int(end.max()) + 1 if n_groups > 0 else 1
+    f = np.full((n_groups, n_lags), np.nan)
+    f[factor_group, factor_lag] = factors["f"].to_numpy()
+    return _Grid(
+        latest=latest,
+        groups=groups,
+        factors=factors,
+        dev_dtype=dev_dtype,
+        first_dev=first_dev,
+        group=group,
+        start=start,
+        start_value=start_value,
+        end=end,
+        factor_group=factor_group,
+        factor_lag=factor_lag,
+        f=f,
+    )
+
+
+def _shares(grid: _Grid) -> np.ndarray:
+    """Share developed per group and lag, NaN where it is not defined."""
+    f = grid.f.copy()
+    # A factor that is not positive leaves no share, like a missing one.
+    f[~(f > 0)] = np.nan
+    # There is no development beyond the end of a group.
+    f[np.arange(grid.n_lags)[None, :] > grid.end[:, None]] = 1.0
+    # Product of the factors of all later lags. A missing factor leaves NaN
+    # in the share of all earlier lags.
+    remaining = np.ones_like(f)
+    with np.errstate(over="ignore", under="ignore", divide="ignore"):
+        remaining[:, :-1] = np.cumprod(f[:, ::-1], axis=1)[:, ::-1][:, 1:]
+        share = 1.0 / remaining
+    # A product that is out of the range of floating point numbers.
+    share[~(np.isfinite(share) & (share > 0))] = np.nan
+    return share
 
 
 def _std_columns(
