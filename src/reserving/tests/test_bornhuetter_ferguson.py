@@ -22,9 +22,7 @@ from reserving import (
     WhittakerHenderson,
     make_scorer,
 )
-from reserving.datasets import load_mortgage, load_taylor_ashe, load_wuthrich_merz
-
-from ._helpers import stack
+from reserving.datasets import load_wuthrich_merz
 
 RTOL = 1e-12
 
@@ -35,24 +33,6 @@ def wuthrich_merz():
     df = load_wuthrich_merz()
     prior = df.select("origin", "prior").unique().sort("origin")
     return df.select("origin", "dev", "premium"), df["claims"], prior
-
-
-@pytest.fixture
-def two_lobs():
-    """Two triangles as groups, with a premium and a prior per origin period."""
-    df = stack(
-        motor=load_taylor_ashe(),
-        mortgage=load_mortgage().with_columns(pl.col("origin") + 2000),
-    ).with_columns(
-        premium=pl.when(lob="motor").then(8e6).otherwise(2.5e6)
-        + 1e4 * (pl.col("origin") % 100)
-    )
-    prior = (
-        df.select("lob", "origin", prior=0.8 * pl.col("premium"))
-        .unique()
-        .sort("lob", "origin")
-    )
-    return df.drop("claims"), df["claims"], prior
 
 
 def shares(factors, latest_dev):

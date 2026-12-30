@@ -44,6 +44,7 @@ considered, and why they were rejected.
 | Framework | scikit-learn estimator (`BaseEstimator`), hard dependency | decided | [§5] |
 | Model composition | One estimator, with smoother and tail as parameter objects | decided | [§6] |
 | Prediction | Several `predict_*` methods on the fitted model, no result object | decided | [§7] |
+| Another start | `as_of` and `latest` on the `predict_*` methods, nothing is estimated again | decided; dates *open* | [§7] |
 | Weights | `sample_weight` is the user weight; volume enters through exposure and `alpha` | decided; weights of future cells *open* | [§8] |
 | Overrides | A frame in the same format as `factors_` | decided | [§8] |
 | Uncertainty | Mack (1999) recursion; explicit inputs where no estimator exists | decided | [§9] |
@@ -330,6 +331,42 @@ polars frame:
   and reserves per origin, and their totals. Standard errors of single increments
   and of calendar period cash flows need covariances that Mack's recursion does
   not provide. They are left to the bootstrap.
+
+### 7.1 Another start
+
+A prediction starts from the latest cells of the training data. Two arguments
+of all `predict` methods start from other cells, with the fitted factors and
+without estimating anything.
+
+| Argument | Starts from | Needs |
+|---|---|---|
+| `as_of` | The training cells up to a calendar period | `cells_` |
+| `latest` | Given cells, a frame like `latest_` | Nothing but the factors |
+
+*Decided:*
+
+- **Arguments of the `predict` methods,** not an object that looks like a model
+  of the earlier date. Nothing is hidden in a state, and `predict` cannot be
+  mistaken for a fit.
+- **`as_of` is a calendar period,** an integer in the unit of the `calendar`
+  column. It is one value for all groups and does not depend on the numbering
+  of the lags, as a cell on the diagonal would.
+- **`latest` is a frame like `latest_`,** not `(X, y)` as in `fit`: `predict`
+  takes no `y`, and its `X` are the cells to predict.
+- **The end of development is that of the training data.** It does not move
+  with the start. An origin period that is given beyond it is fully developed,
+  which every later diagonal needs for its oldest origin period.
+- **No standard errors with `as_of`,** because the factors are estimated with
+  the cells that are predicted. With `latest` they are available.
+- **Internally, both resolve to one object** with the cells to start from. The
+  `predict` methods and the hooks of the estimators only see this object.
+
+*Open:*
+
+- **Dates.** The package has integer periods only. `as_of` could take a date
+  once origin periods can be dates.
+- **A model without its training data** ([§16]) predicts with `latest`. It then
+  has to store the first development lag, which the calendar period needs.
 
 ## 8. Selection, weights and overrides
 
@@ -1131,8 +1168,9 @@ Version 0.1 implements:
 | [§15], [§16] | `links_` with standardised residuals; pickle | Diagnostic functions and plots; a persistence format |
 
 Version 0.2 adds `BornhuetterFerguson` with the priors `LossRatio` and
-`CapeCod` ([§13]), cumulative claims of zero in `ChainLadder`, and two more
-data sets, one of them with premium and prior.
+`CapeCod` ([§13]), predictions that start from other cells than the latest
+ones ([§7]), cumulative claims of zero in `ChainLadder`, and two more data
+sets, one of them with premium and prior.
 
 The code is laid out for the extensions:
 

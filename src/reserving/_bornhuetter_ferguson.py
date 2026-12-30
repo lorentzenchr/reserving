@@ -8,10 +8,15 @@ import polars as pl
 from numpy.typing import ArrayLike
 from sklearn.base import clone
 
-from reserving._base import BaseDevelopmentEstimator
+from reserving._base import BaseDevelopmentEstimator, Start
 from reserving._keys import Keys
 from reserving._prior import BasePrior, check_origin_values, exposure_per_origin
-from reserving._projection import Projection, project_direct, share_developed
+from reserving._projection import (
+    Projection,
+    last_observed_lag,
+    project_direct,
+    share_developed,
+)
 from reserving._utils import aggregate, describe_rows, is_integer, join
 
 
@@ -142,6 +147,13 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
 
     **Standard errors** are not available yet, `return_std=True` raises.
 
+    **Another start.** With `as_of` or `latest`, the `predict` methods start
+    from other cells than the latest ones. The factors, the priors and the
+    loss ratio of [`CapeCod`][reserving.CapeCod] stay as fitted. The latest
+    value and the share developed are those of the cells to start from, and
+    the iterations are applied to them. An origin period that is not in the
+    training data has no prior and is not predicted.
+
     **Backtesting** with [`DiagonalSplit`][reserving.DiagonalSplit] needs a
     prior for every origin period that is tested, so a prior for the latest
     origin periods only does not work. It also truncates the triangle: the
@@ -255,11 +267,14 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
         estimator = clone(self.estimator)._fit_pattern(X, y, sample_weight)
         keys = estimator._keys()
         latest = estimator.latest_.sort(keys.series)
-        # The grid of the projection has to be that of the shares: both are
-        # made from all origin periods, with or without a prior.
         origins = join(
             latest.with_columns(pl.col("latest").cast(pl.Float64)),
-            share_developed(latest, estimator._pattern(), keys),
+            share_developed(
+                latest,
+                estimator._pattern(),
+                keys,
+                observed_end=last_observed_lag(latest, keys),
+            ),
             on=keys.series,
         )
         if isinstance(self.prior, pl.DataFrame):
@@ -283,27 +298,14 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
                 f"e.g.:{describe_rows(origins.select(keys.series), limit=3)}"
             )
             raise ValueError(msg)
-        # Every further iteration takes the previous ultimate as its level.
-        # A null, i.e. no prior or no share developed, is NaN in the arrays.
-        claims, developed = (
-            origins["latest"].to_numpy(),
-            origins["developed"].to_numpy(),
-        )
-        level = origins["prior"].to_numpy()
-        for _ in range(n_iter - 1):
-            level = claims + (1.0 - developed) * level
 
         self.estimator_ = estimator
         self.prior_ = origins.select(
             *keys.series, "exposure", "loss_ratio", "prior", "developed"
         )
-        self._origins_ = origins.select(
-            *keys.series,
-            "latest_dev",
-            "latest",
-            "_missing_dev",
-            _level=pl.Series(level, dtype=pl.Float64).fill_nan(None),
-        )
+        # The iterations are applied by the predict methods, which may start
+        # from other cells than the latest ones.
+        self._n_iter_ = n_iter
         self.cells_ = estimator.cells_
         self.latest_ = estimator.latest_
         return self
@@ -346,21 +348,74 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
     # ------------------------------------------------------------------
     # Prediction
     # ------------------------------------------------------------------
-    def _predicted(self) -> pl.DataFrame:
-        keys = self._keys()
-        with_prior = self.prior_.filter(pl.col("prior").is_not_null())
-        return self.latest_.join(with_prior, on=keys.series, how="semi")
+    def _origins(self, start: Start) -> pl.DataFrame:
+        """What the projection needs per origin period of `start`.
 
-    def _check_predicted(self, series: pl.DataFrame | None = None) -> None:
+        Returns
+        -------
+        polars.DataFrame
+            The rows of `start.latest`, with `latest` in Float64, and
+
+            - `developed`, `_missing_dev`: the share developed at the cell to
+              start from, see `share_developed`,
+            - `_level`: the amount that is spread over the future lags. It is
+              the prior, or the ultimate of the previous iteration. It is
+              null without a prior or without a share developed.
+        """
         keys = self._keys()
-        without = self.prior_.filter(pl.col("prior").is_null()).select(keys.series)
+        pattern = self.estimator_._pattern()
+        latest = start.latest.sort(keys.series)
+        shares = share_developed(
+            latest, pattern, keys, observed_end=self._observed_end()
+        )
+        origins = join(
+            latest.with_columns(pl.col("latest").cast(pl.Float64)),
+            shares,
+            on=keys.series,
+        )
+        origins = join(
+            origins, self.prior_.select(*keys.series, "prior"), on=keys.series
+        )
+        # Every further iteration takes the previous ultimate as its level.
+        # A null, i.e. no prior or no share developed, is NaN in the arrays.
+        claims = origins["latest"].to_numpy()
+        developed = origins["developed"].to_numpy()
+        level = origins["prior"].to_numpy()
+        for _ in range(self._n_iter_ - 1):
+            level = claims + (1.0 - developed) * level
+        return origins.select(
+            *keys.series,
+            "latest_dev",
+            "latest",
+            "developed",
+            "_missing_dev",
+            _level=pl.Series(level, dtype=pl.Float64).fill_nan(None),
+        )
+
+    def _with_prior(self) -> pl.DataFrame:
+        """The origin periods of the training data that have a prior."""
+        keys = self._keys()
+        return self.prior_.filter(pl.col("prior").is_not_null()).select(keys.series)
+
+    def _predicted(self, start: Start) -> pl.DataFrame:
+        keys = self._keys()
+        return start.latest.join(self._with_prior(), on=keys.series, how="semi")
+
+    def _check_predicted(
+        self, start: Start, series: pl.DataFrame | None = None
+    ) -> None:
+        keys = self._keys()
+        # Also an origin period that is not in the training data has none.
+        without = start.latest.select(keys.series).join(
+            self._with_prior(), on=keys.series, how="anti"
+        )
         if series is not None:
             without = without.join(series, on=keys.series, how="semi")
             what = "X contains cells of origin periods without a prior"
         else:
             if keys.groups:
                 # A group without any prior is left out as a whole.
-                groups = self._predicted().select(keys.groups).unique()
+                groups = self._predicted(start).select(keys.groups).unique()
                 without = without.join(groups, on=keys.groups, how="semi")
             what = (
                 "This prediction is a sum over all origin periods of a "
@@ -380,6 +435,7 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
     def _check_complete(
         self,
         cells: pl.DataFrame,
+        start: Start,
         *,
         return_std: bool,
         requested: pl.DataFrame | None = None,
@@ -390,7 +446,7 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
             missing = missing.join(requested, on=keys.cell, how="semi")
         if missing.height == 0:
             return
-        affected = self._origins_.join(missing, on=keys.series, how="semi")
+        affected = self._origins(start).join(missing, on=keys.series, how="semi")
         lags = aggregate(
             affected.filter(pl.col("_missing_dev").is_not_null()),
             keys.groups,
@@ -417,7 +473,7 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
         )
         raise ValueError(msg)
 
-    def _project(self, *, return_std: bool) -> Projection:
+    def _project(self, start: Start, *, return_std: bool) -> Projection:
         if return_std:
             msg = (
                 "Standard errors are not available for Bornhuetter-Ferguson "
@@ -425,7 +481,14 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
             )
             raise NotImplementedError(msg)
         keys = self._keys()
-        projection = project_direct(self._origins_, self.estimator_._pattern(), keys)
+        projection = project_direct(
+            self._origins(start),
+            self.estimator_._pattern(),
+            keys,
+            observed_end=self._observed_end(),
+        )
         # An origin period without a prior has no level and is not predicted.
-        cells = projection.cells.join(self._predicted(), on=keys.series, how="semi")
+        cells = projection.cells.join(
+            self._predicted(start), on=keys.series, how="semi"
+        )
         return Projection(cells=cells, totals=None)

@@ -8,7 +8,7 @@ import numpy as np
 import polars as pl
 
 from reserving._keys import Keys
-from reserving._utils import describe_rows, to_int
+from reserving._utils import aggregate, describe_rows, to_int
 
 # Columns of standard errors: the standard error of prediction and its two
 # parts, with std^2 = std_process^2 + std_parameter^2.
@@ -55,6 +55,7 @@ def project(
     factors: pl.DataFrame,
     keys: Keys,
     *,
+    observed_end: pl.DataFrame,
     alpha: float,
     return_std: bool,
 ) -> Projection:
@@ -74,21 +75,28 @@ def project(
     variance with the term of se(f_j).
 
     The end of development of a group is the later of its last observed lag
-    and its last lag with a factor. Missing factors in between do not raise
+    of the training data, `observed_end`, and its last lag with a factor. It
+    does not depend on the cells to start from: an origin period that starts
+    beyond it has no future cells. Missing factors in between do not raise
     here: the cells that need them are null, see `Projection`, and the caller
     decides with `check_complete` which of them matter.
 
     Parameters
     ----------
     latest : polars.DataFrame
-        One row per origin period with the group columns, the origin column,
-        `latest_dev` and `latest`.
+        The cells to start from: one row per origin period with the group
+        columns, the origin column, `latest_dev` and `latest`. These may be
+        other cells than the latest ones of the training data, and only some
+        of the origin periods.
     factors : polars.DataFrame
         One row per group and development lag with the group columns, the lag
         column, `f`, `sigma` and `se`. The factor of a lag develops the previous
         lag to this lag.
     keys : Keys
         Names of the key columns.
+    observed_end : polars.DataFrame
+        Last observed development lag of the training data per group, with
+        the group columns and `latest_dev`, see `last_observed_lag`.
     alpha : float
         Variance exponent.
     return_std : bool
@@ -97,7 +105,7 @@ def project(
     # The recursion is sequential in the development lag but independent across
     # origin periods and groups. It is therefore run on dense arrays of shape
     # (origin periods, lags) and (groups, lags), with one loop over the lags.
-    grid = _make_grid(latest, factors, keys)
+    grid = _make_grid(latest, factors, keys, observed_end)
     factors = grid.factors
     groups, n_groups, n_lags = grid.groups, grid.n_groups, grid.n_lags
     group, start, start_value, end = grid.group, grid.start, grid.start_value, grid.end
@@ -185,8 +193,26 @@ def project(
     return Projection(cells=cells, totals=totals)
 
 
+def last_observed_lag(latest: pl.DataFrame, keys: Keys) -> pl.DataFrame:
+    """Last observed development lag per group, the `observed_end` of `project`.
+
+    Parameters
+    ----------
+    latest : polars.DataFrame
+        The latest cells of all origin periods of the training data, with the
+        group columns and `latest_dev`.
+    keys : Keys
+        Names of the key columns.
+    """
+    return aggregate(latest, keys.groups, pl.col("latest_dev").max())
+
+
 def share_developed(
-    latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys
+    latest: pl.DataFrame,
+    factors: pl.DataFrame,
+    keys: Keys,
+    *,
+    observed_end: pl.DataFrame,
 ) -> pl.DataFrame:
     """Share of the ultimate that an origin period has developed so far.
 
@@ -194,31 +220,33 @@ def share_developed(
 
         z_j = 1 / (f_{j+1} * ... * f_end),
 
-    with the end of development as in `project`. It is 1 at the end. It may
-    exceed 1 if later factors are below 1, as for incurred claims.
+    with the end of development as in `project`. It is 1 at the end and
+    beyond. It may exceed 1 if later factors are below 1, as for incurred
+    claims.
 
     Parameters
     ----------
     latest : polars.DataFrame
-        One row per origin period with the group columns, the origin column,
-        `latest_dev` and `latest`. The end of development of a group follows
-        from all of its origin periods, so none may be left out.
+        The cells to start from, as in `project`.
     factors : polars.DataFrame
         One row per group and development lag with the group columns, the lag
         column and `f`.
     keys : Keys
         Names of the key columns.
+    observed_end : polars.DataFrame
+        Last observed development lag of the training data per group, as in
+        `project`.
 
     Returns
     -------
     polars.DataFrame
         One row per origin period with the group columns, the origin column and
 
-        - `developed`: the share at the latest observed lag. It is null if a
-          later lag has no positive factor, which leaves no share.
+        - `developed`: the share at the lag of the cell to start from. It is
+          null if a later lag has no positive factor, which leaves no share.
         - `_missing_dev`: the first such lag, null if there is none.
     """
-    grid = _make_grid(latest, factors, keys)
+    grid = _make_grid(latest, factors, keys, observed_end)
     share = _shares(grid)[grid.group, grid.start]
     unusable = grid.is_future() & ~(grid.f[grid.group] > 0)
     # The first later lag without a usable factor, if there is one.
@@ -232,7 +260,11 @@ def share_developed(
 
 
 def project_direct(
-    latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys
+    latest: pl.DataFrame,
+    factors: pl.DataFrame,
+    keys: Keys,
+    *,
+    observed_end: pl.DataFrame,
 ) -> Projection:
     """Spread a given amount over the future lags by the development pattern.
 
@@ -249,14 +281,15 @@ def project_direct(
     Parameters
     ----------
     latest : polars.DataFrame
-        One row per origin period with the group columns, the origin column,
-        `latest_dev`, `latest` and `_level`. As for `share_developed`, no
-        origin period of a group may be left out.
+        The cells to start from, as in `project`, with the column `_level`.
     factors : polars.DataFrame
         One row per group and development lag with the group columns, the lag
         column and `f`.
     keys : Keys
         Names of the key columns.
+    observed_end : polars.DataFrame
+        Last observed development lag of the training data per group, as in
+        `project`.
 
     Returns
     -------
@@ -265,7 +298,7 @@ def project_direct(
         an origin period whose level is null or whose share developed is not
         defined, see `share_developed`.
     """
-    grid = _make_grid(latest, factors, keys)
+    grid = _make_grid(latest, factors, keys, observed_end)
     share = _shares(grid)[grid.group]
     share_start = share[np.arange(grid.group.shape[0]), grid.start]
     level = grid.latest["_level"].cast(pl.Float64).to_numpy()
@@ -279,13 +312,13 @@ def project_direct(
 class _Grid:
     """Origin periods and factors as dense arrays.
 
-    Lags are counted from the first latest lag of all origin periods, which
-    has the index 0.
+    Lags are counted from the first lag of the cells to start from, which has
+    the index 0.
 
     Attributes
     ----------
     latest : polars.DataFrame
-        The origin periods, sorted by group and origin. All arrays over
+        The cells to start from, sorted by group and origin. All arrays over
         origin periods are in this order.
     groups : polars.DataFrame
         The groups with their index in column `_group`.
@@ -298,14 +331,14 @@ class _Grid:
     group : ndarray of shape (n_series,)
         Index of the group of an origin period.
     start : ndarray of shape (n_series,)
-        Index of the latest observed lag.
+        Index of the lag of the cell to start from.
     start_value : ndarray of shape (n_series,)
-        Latest observed value.
+        Value of the cell to start from.
     end : ndarray of shape (n_groups,)
         Index of the end of development of a group: the later of its last
-        observed lag and its last lag with a factor. A lag in between may
-        lack a factor. The last observed lag is that of the origin periods in
-        `latest`, so the grid has to be made from all of them.
+        observed lag of the training data and its last lag with a factor. A
+        lag in between may lack a factor. It does not depend on `latest`: an
+        origin period may start beyond it, and the index may be negative.
     factor_group, factor_lag : ndarray of shape (n_factors,)
         Index of group and lag of the rows of `factors`.
     f : ndarray of shape (n_groups, n_lags)
@@ -358,11 +391,14 @@ class _Grid:
         )
 
 
-def _make_grid(latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys) -> _Grid:
+def _make_grid(
+    latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys, observed_end: pl.DataFrame
+) -> _Grid:
     dev_dtype = factors.schema[keys.dev]
-    groups = _group_index(latest, factors, keys)
+    groups = _group_index(latest, factors, observed_end, keys)
     latest = _with_group_index(latest, groups, keys).sort("_group", keys.origin)
     factors = _with_group_index(factors, groups, keys).filter(pl.col("f").is_not_null())
+    observed_end = _with_group_index(observed_end, groups, keys)
     n_groups = groups.height
 
     first_dev = to_int(latest["latest_dev"].min()) if latest.height > 0 else 0
@@ -374,10 +410,14 @@ def _make_grid(latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys) -> _Grid
 
     factor_group = factors["_group"].to_numpy().astype(np.intp)
     factor_lag = factors[keys.dev].to_numpy().astype(np.int64) - first_dev
-    end = np.zeros(n_groups, dtype=np.int64)
-    np.maximum.at(end, group, start)
+    # A group without observed lag and without factor has no development.
+    end = np.full(n_groups, -1, dtype=np.int64)
+    observed_group = observed_end["_group"].to_numpy().astype(np.intp)
+    observed_lag = observed_end["latest_dev"].to_numpy().astype(np.int64) - first_dev
+    np.maximum.at(end, observed_group, observed_lag)
     np.maximum.at(end, factor_group, factor_lag)
-    n_lags = int(end.max()) + 1 if n_groups > 0 else 1
+    # The arrays also cover an origin period that starts beyond the end.
+    n_lags = int(max(end.max(initial=0), start.max(initial=0))) + 1
     f = np.full((n_groups, n_lags), np.nan)
     f[factor_group, factor_lag] = factors["f"].to_numpy()
     return _Grid(
@@ -503,13 +543,14 @@ def check_complete(
 
 
 def _group_index(
-    latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys
+    latest: pl.DataFrame, factors: pl.DataFrame, observed_end: pl.DataFrame, keys: Keys
 ) -> pl.DataFrame:
     """Frame of all groups with a running index in column `_group`."""
     if not keys.groups:
         return pl.DataFrame({"_group": [0]}, schema={"_group": pl.UInt32})
+    frames = (latest, factors, observed_end)
     return (
-        pl.concat([latest.select(keys.groups), factors.select(keys.groups)])
+        pl.concat([frame.select(keys.groups) for frame in frames])
         .unique()
         .sort(keys.groups)
         .with_row_index("_group")

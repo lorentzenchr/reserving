@@ -16,7 +16,9 @@ errors of Mack, Bornhuetter-Ferguson, Benktander and Cape Cod, built on
 - **Estimators follow scikit-learn.** `ChainLadder` has `fit` and `predict`, can be
   cloned and tuned with `GridSearchCV`, and is configured by parameters only.
 - **A calibrated model is reused.** `BornhuetterFerguson` wraps a `ChainLadder`
-  and adds a prior per origin period, so one fit gives both predictions.
+  and adds a prior per origin period, so one fit gives both predictions. The
+  fitted factors can be applied to another diagonal, e.g. that of the next
+  quarter, without fitting again.
 - **Every step is visible.** The fitted model shows each development factor as
   estimated, as smoothed and as finally used, with the reason for the difference.
 - **Results are reproducible.** The tests reproduce the tables of Mack (1993, 1999)

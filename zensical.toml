@@ -21,6 +21,7 @@ nav = [
     { "Control the development factors" = "how_to/factors.md" },
     { "Smooth the factors and add a tail" = "how_to/smoothing_and_tail.md" },
     { "Use a prior: Bornhuetter-Ferguson, Benktander and Cape Cod" = "how_to/bornhuetter_ferguson.md" },
+    { "Predict from another diagonal" = "how_to/another_start.md" },
     { "Fit many triangles at once" = "how_to/groups.md" },
     { "Combine claim numbers and average claim sizes" = "how_to/frequency_severity.md" },
     { "Select a model by backtesting" = "how_to/model_selection.md" },

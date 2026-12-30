@@ -10,7 +10,7 @@ from typing import Self
 import polars as pl
 from numpy.typing import ArrayLike
 
-from reserving._base import BaseDevelopmentEstimator
+from reserving._base import BaseDevelopmentEstimator, Start
 from reserving._factors import (
     build_links,
     check_exposure,
@@ -569,7 +569,8 @@ class ChainLadder(BaseDevelopmentEstimator):
         not_positive = self.latest_.filter(pl.col("latest") <= 0)
         if not_positive.height == 0:
             return
-        future = self._project(return_std=False).cells.select(keys.series).unique()
+        projection = self._project(self._start(), return_std=False)
+        future = projection.cells.select(keys.series).unique()
         not_positive = not_positive.join(future, on=keys.series, how="semi")
         if not_positive.height == 0:
             return
@@ -587,12 +588,13 @@ class ChainLadder(BaseDevelopmentEstimator):
     def _pattern(self) -> pl.DataFrame:
         return self.factors_.select(*self._keys().lag, "f")
 
-    def _project(self, *, return_std: bool) -> Projection:
+    def _project(self, start: Start, *, return_std: bool) -> Projection:
         keys = self._keys()
         return project(
-            self.latest_,
+            start.latest,
             self.factors_.select(*keys.lag, "f", "sigma", "se"),
             keys,
+            observed_end=self._observed_end(),
             alpha=float(self.alpha),
             return_std=return_std,
         )

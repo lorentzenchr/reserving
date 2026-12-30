@@ -441,3 +441,79 @@ def test_bornhuetter_ferguson_against_plain_loops(df, n_iter, tail, every):
         if cashflow.height > 0:
             reserve = totals.join(cashflow, on="lob", how="left").fill_null(0.0)
             assert_allclose(reserve["incremental"], reserve["reserve"], **tolerance)
+
+
+# ----------------------------------------------------------------------------
+# Another start
+# ----------------------------------------------------------------------------
+@settings(max_examples=200, deadline=None)
+@given(
+    df=ragged_triangles(zeros=True),
+    back=st.integers(min_value=1, max_value=4),
+    tail=st.sampled_from([None, 1.1]),
+)
+def test_another_start_against_plain_loops(df, back, tail):
+    """Predictions from an earlier diagonal agree with plain loops.
+
+    The factors and the end of development are those of the full triangle,
+    wherever the prediction starts. `as_of` and the same cells given as
+    `latest` agree.
+    """
+    X, y, weight = df.select("lob", "origin", "dev"), df["claims"], df["weight"]
+    summary = triangle_summary(df, group_by="lob", value="claims", weight="weight")
+    assume((summary["n_factors"] > 0).all())
+    position = df["origin"] + df["dev"] - df["dev"].min()
+    as_of = int(position.max()) - back
+    assume(as_of >= position.min())
+    cl = ChainLadder(group_by="lob", tail=tail)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "[0-9]+ link.s. start from a value of zero")
+        cl.fit(X, y, sample_weight=weight)
+
+    with_factor = cl.factors_.filter(pl.col("f").is_not_null())
+    factors = {
+        (lob, dev): f for lob, dev, f in with_factor.select("lob", "dev", "f").rows()
+    }
+    end = {lob: dev for lob, dev in df.group_by("lob").agg(pl.col("dev").max()).rows()}
+    for lob, dev in factors:
+        end[lob] = max(end[lob], dev)
+    start = (
+        df.filter(position <= as_of)
+        .sort("lob", "origin", "dev")
+        .group_by("lob", "origin", maintain_order=True)
+        .agg(latest_dev=pl.col("dev").last(), latest=pl.col("claims").last())
+    )
+
+    tolerance = {"rtol": 1e-9, "atol": 1e-9 * df["claims"].max()}
+    ultimates = []
+    for lob, origin, latest_dev, latest in start.rows():
+        later = [factors.get((lob, dev)) for dev in range(latest_dev + 1, end[lob] + 1)]
+        ultimate = None if None in later else latest * float(np.prod(later))
+        ultimates.append(ultimate)
+        cell = pl.DataFrame(
+            {"lob": [lob], "origin": [origin], "dev": [end[lob]]},
+            schema=X.schema,
+        )
+        for where in ({"as_of": as_of}, {"latest": start}):
+            if ultimate is None:
+                with pytest.raises(ValueError, match="needs a development factor"):
+                    cl.predict(cell, **where)
+            else:
+                assert_allclose(cl.predict(cell, **where), ultimate, **tolerance)
+    if None not in ultimates:
+        result = cl.predict_ultimate(as_of=as_of)
+        assert_frame_equal(result.select(start.columns), start)
+        assert_allclose(result["ultimate"], ultimates, **tolerance)
+        assert_frame_equal(result, cl.predict_ultimate(latest=start))
+        future = pl.col("observed").not_()
+        assert_frame_equal(
+            cl.predict_development(as_of=as_of).filter(future),
+            cl.predict_development(latest=start).filter(future),
+        )
+        assert_frame_equal(
+            cl.predict_cashflow(as_of=as_of), cl.predict_cashflow(latest=start)
+        )
+    else:
+        for where in ({"as_of": as_of}, {"latest": start}):
+            with pytest.raises(ValueError, match="needs a development factor"):
+                cl.predict_ultimate(**where)
