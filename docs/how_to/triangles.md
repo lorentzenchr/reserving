@@ -36,6 +36,20 @@ print(df.head(3))
   up to that date, also for a period without any change: repeat the previous
   value. Only origin periods at the last development lag may end earlier.
 
+!!! warning "Do not use Float32 for claims"
+
+    Float32 resolves about 7 digits. Sums of claims in this dtype are visibly
+    wrong for large triangles, and amounts that cancel leave values that are
+    not zero. The estimators convert the values to Float64, but this does not
+    bring back what was lost before. Compute cumulative claims in Float64, or
+    exactly in an integer or decimal dtype. Float32 has no advantage here: a
+    triangle is small.
+
+    For this reason, the limit below which a value
+    [counts as zero](factors.md#cumulative-claims-of-zero) is much wider for
+    Float32: 0.0012% of the largest value of the triangle, which can be a real,
+    small amount.
+
 ## The first development lag
 
 The package does not prescribe whether the lags start at 0 or at 1. It takes the

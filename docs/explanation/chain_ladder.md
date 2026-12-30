@@ -94,9 +94,9 @@ for $\alpha < 2$ and follows a rule instead:
   $\alpha < 1$ the factor as well. A value therefore counts as zero if its
   absolute value is at most 100 times the machine epsilon of its dtype,
   relative to the largest absolute value of its triangle. This is 2.2e-14 for
-  Float64 and 1.2e-5 for Float32, far below what the data can resolve at that
-  scale. Integer and decimal dtypes have no rounding errors, so there only
-  zero is zero. For `alpha`, there is no such tolerance: only an `alpha` of
+  Float64, far below any real amount, and 1.2e-5 for Float32, which is one
+  reason not to use that dtype. Integer and decimal dtypes have no rounding
+  errors, so there only zero is zero. For `alpha`, there is no such tolerance: only an `alpha` of
   exactly 1 lets a link from zero enter the factor.
 - **A lag without a link that starts from a positive value has no factor**, as
   a lag without links. It can be given by `factors`.

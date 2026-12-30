@@ -219,7 +219,9 @@ class ChainLadder(BaseDevelopmentEstimator):
       times the machine epsilon of the dtype of `y`, relative to the largest
       absolute value of its group: 2.2e-14 for Float64 and 1.2e-5 for
       Float32. Integer and decimal dtypes have no rounding errors, so there
-      only zero is zero. `cells_` shows the values as they are used.
+      only zero is zero. `cells_` shows the values as they are used. The limit
+      of Float32 can reach real, small amounts. Do not use this dtype for
+      claims.
     - A lag without a link that starts from a positive value has no factor.
     - If the factor of a lag is given by `factors`, `fit` neither raises nor
       warns for the links into this lag. A link that cannot be used, also one
@@ -314,8 +316,10 @@ class ChainLadder(BaseDevelopmentEstimator):
             Triangle in long format: one row per observed cell with the columns
             named by `origin`, `dev` and `group_by`. Other columns are ignored.
         y : array-like of shape (n_rows,)
-            Cumulative claims of the cells. A floating point value that is a
-            rounding error of zero counts as zero, see the Notes of the class.
+            Cumulative claims of the cells. They are converted to Float64. A
+            floating point value that is a rounding error of zero counts as
+            zero, see the Notes of the class. Do not compute them in Float32,
+            which resolves 7 digits only.
         sample_weight : array-like of shape (n_rows,) or None, default=None
             Weight of the link that leads into the cell, i.e. of its link ratio.
             A weight of 0 excludes the link ratio from the estimation of the
