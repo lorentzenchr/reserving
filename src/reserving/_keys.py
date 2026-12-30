@@ -39,6 +39,7 @@ RESERVED_NAMES = frozenset(
         "n_links",
         "n_missing_factors",
         "n_negative",
+        "n_null",
         "n_origins",
         "n_short_origins",
         "observed",

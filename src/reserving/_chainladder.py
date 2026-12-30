@@ -138,7 +138,8 @@ class ChainLadder(BaseDevelopmentEstimator):
         no factor of the group was smoothed. None without smoother.
     links_ : polars.DataFrame
         One row per link, i.e. per training cell with a previous cell, with the
-        key columns and
+        key columns and the columns below. A link needs both of its values, so
+        there is none into or out of a cell whose value is unknown.
 
         - `previous`: cumulative value of the previous lag,
         - `link_ratio`: value divided by `previous`, null if `previous` is zero,
@@ -154,11 +155,11 @@ class ChainLadder(BaseDevelopmentEstimator):
     cells_ : polars.DataFrame
         The training cells with the key columns and `value`. The values are
         Float64 as the estimation uses them. If `y` has a decimal dtype, they
-        are `y` as it is given.
+        are `y` as it is given. A value that is unknown is null.
     latest_ : polars.DataFrame
-        The latest observed cell of every origin period, with the columns
-        `latest_dev` and `latest`, the latter with the dtype of `value` in
-        `cells_`.
+        The latest observed cell of every origin period, i.e. the latest one
+        with a known value, with the columns `latest_dev` and `latest`, the
+        latter with the dtype of `value` in `cells_`.
 
     See Also
     --------
@@ -234,6 +235,27 @@ class ChainLadder(BaseDevelopmentEstimator):
       by multiplication, so the ultimate is zero as well. The standard error
       of such an origin period is NaN, and the standard error of the total of
       its group leaves it out. `fit` warns.
+
+    A value of null in `y` is a cell whose value is unknown:
+
+    - The links into and out of the cell are not used, for the factor and for
+      $\hat\sigma_j$. This is more than a `sample_weight` of 0 on the cell,
+      which leaves out the link into it and keeps its value. The weights of
+      these two links do not matter.
+    - An origin period is developed from its latest known value. If the value
+      on the latest diagonal is unknown, this is over more lags, with the
+      standard error of all of them, and the reserve includes the claims of
+      the periods since the latest known value.
+    - A cell before the latest known value of its origin period is not
+      predicted. Its forward projection would ignore the later values.
+    - The rows define the triangle, also those without a value. A null is
+      possible up to the latest diagonal with a known value of its group, and
+      the development does not end before the last lag of the rows.
+    - `fit` warns and names the cells. A null from a join or a pivot often
+      stands for a period without claims, i.e. for the value of the previous
+      lag. Leaving out such links leaves out link ratios of 1, and the
+      factors are too high. In general, the estimates are only unbiased if
+      the choice of the cells does not depend on their values.
 
     The standard errors are those of Mack: the root of the mean squared error
     of prediction of the ultimate, over the whole remaining development. They
@@ -325,6 +347,10 @@ class ChainLadder(BaseDevelopmentEstimator):
             counts as zero, see the Notes of the class. Use a decimal dtype,
             which is exact and is kept in `cells_` and `latest_`, or Float64.
             Do not compute them in Float32, which resolves 7 digits only.
+
+            A value that is unknown is given as null, which needs a polars
+            Series, see the Notes of the class. NaN and infinite values are
+            refused.
         sample_weight : array-like of shape (n_rows,) or None, default=None
             Weight of the link that leads into the cell, i.e. of its link ratio.
             A weight of 0 excludes the link ratio from the estimation of the
@@ -347,8 +373,10 @@ class ChainLadder(BaseDevelopmentEstimator):
         ------
         ValueError
             If `X` is not a valid triangle, see
-            [`validate_triangle`][reserving.validate_triangle]. Also if a link
-            with positive weight starts from a negative value or, for
+            [`validate_triangle`][reserving.validate_triangle]. This includes a
+            null in `y` after the latest diagonal with a known value of its
+            group, and an origin period without any known value. Also if a
+            link with positive weight starts from a negative value or, for
             `alpha < 1`, leads from zero to a value that is not zero, unless
             the factor of its lag is given by `factors`.
 
@@ -362,6 +390,7 @@ class ChainLadder(BaseDevelopmentEstimator):
             ultimate is then zero or negative, and its standard error is NaN.
             The standard error of the total of its group leaves out the origin
             periods at zero.
+            If `y` contains null, i.e. values that are unknown.
             Also if the smoother replaces factors that it could not use, see
             [`ExponentialDecay`][reserving.ExponentialDecay].
         """

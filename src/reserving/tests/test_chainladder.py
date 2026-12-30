@@ -1553,8 +1553,9 @@ def test_invalid_input(taylor_ashe):
         cl.fit(X, y, sample_weight=[1, 1, 1])
     with pytest.raises(ValueError, match="sample_weight must not be negative"):
         cl.fit(X, y, sample_weight=-np.ones(X.height))
-    with pytest.raises(ValueError, match="y must not contain null, NaN or infinite"):
-        cl.fit(X, pl.Series([None, *y.to_list()[1:]]))
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="y must not contain NaN or infinite"):
+            cl.fit(X, pl.Series([bad, *y.to_list()[1:]]))
     with pytest.raises(ValueError, match="sample_weight must not contain null, NaN"):
         cl.fit(X, y, sample_weight=np.full(X.height, np.nan))
     with pytest.raises(TypeError, match="y must be numeric"):
@@ -1571,6 +1572,315 @@ def test_invalid_input(taylor_ashe):
         cl.fit(X.filter(pl.col("dev") != 4), y.filter(X["dev"] != 4))
     with pytest.raises(ValueError, match=r"X is missing the columns \['lob'\]"):
         ChainLadder(group_by="lob").fit(X, y)
+
+
+# ----------------------------------------------------------------------------
+# Values that are unknown (null)
+# ----------------------------------------------------------------------------
+NULL_WARNING = "y contains null, i.e. cells whose value is unknown"
+
+
+def with_null(y, X, *cells):
+    """`y` with null in the cells given as (origin, dev)."""
+    is_cell = pl.any_horizontal(
+        (pl.col("origin") == origin) & (pl.col("dev") == dev) for origin, dev in cells
+    )
+    return X.select(y=pl.when(is_cell).then(None).otherwise(y))["y"]
+
+
+def fit_with_null(X, y, *, sample_weight=None, **params):
+    with pytest.warns(UserWarning, match=NULL_WARNING):
+        return ChainLadder(**params).fit(X, y, sample_weight=sample_weight)
+
+
+@pytest.mark.parametrize("alpha", [0, 1, 2])
+@pytest.mark.parametrize("last_n", [None, 4])
+def test_null_leaves_out_the_links_into_and_out_of_its_cell(raa, alpha, last_n):
+    """An unknown value is as a weight of 0 on the two links of its cell."""
+    X, y = raa
+    params = {"alpha": alpha, "last_n": last_n}
+    is_link = (pl.col("origin") == 1984) & pl.col("dev").is_in([3, 4])
+    weight = X.select(w=pl.when(is_link).then(0.0).otherwise(1.0))["w"]
+    expected = ChainLadder(**params).fit(X, y, sample_weight=weight)
+    cl = fit_with_null(X, with_null(y, X, (1984, 3)), **params)
+
+    assert_frame_equal(cl.factors_, expected.factors_)
+    assert cl.cells_.filter(origin=1984, dev=3)["value"].to_list() == [None]
+    assert_frame_equal(cl.latest_, expected.latest_)
+    # A link needs both of its values.
+    assert_frame_equal(cl.links_, expected.links_.filter(~is_link))
+    for total in (False, True):
+        assert_frame_equal(
+            cl.predict_ultimate(total=total, return_std=True),
+            expected.predict_ultimate(total=total, return_std=True),
+        )
+    assert_frame_equal(cl.predict_cashflow(), expected.predict_cashflow())
+
+
+def test_null_warning_names_the_cells(raa):
+    X, y = raa
+    with pytest.warns(UserWarning, match=NULL_WARNING) as record:
+        ChainLadder().fit(X, with_null(y, X, (1984, 3), (1982, 2)))
+    assert len(record) == 1
+    message = str(record[0].message)
+    assert "2 cell(s)" in message
+    assert "{'origin': 1982, 'dev': 2}\n  {'origin': 1984, 'dev': 3}" in message
+    assert "for a period without claims" in message
+    assert "latest value" not in message
+    # The weights of the links of such a cell do not matter.
+    is_link = (pl.col("origin") == 1984) & pl.col("dev").is_in([3, 4])
+    weight = X.select(w=pl.when(is_link).then(7.0).otherwise(1.0))["w"]
+    y_null = with_null(y, X, (1984, 3))
+    assert_frame_equal(
+        fit_with_null(X, y_null, sample_weight=weight).factors_,
+        fit_with_null(X, y_null).factors_,
+    )
+
+
+def test_null_before_the_latest_value_is_not_predicted(raa):
+    X, y = raa
+    cl = fit_with_null(X, with_null(y, X, (1984, 3)))
+    cells = pl.DataFrame({"origin": [1984, 1984, 1984], "dev": [2, 3, 8]})
+    with pytest.raises(ValueError, match="whose value is unknown") as excinfo:
+        cl.predict(cells)
+    assert str(excinfo.value).endswith("not predicted:\n  {'origin': 1984, 'dev': 3}")
+    assert np.isfinite(cl.predict(cells.filter(pl.col("dev") != 3))).all()
+
+    development = cl.predict_development(return_std=True)
+    rows = development.filter(pl.col("dev").is_between(2, 5), origin=1984)
+    assert rows["observed"].to_list() == [True, False, True, True]
+    assert rows["cumulative"].to_list() == [11555.0, None, 21266.0, 23425.0]
+    # Neither the increment into the cell nor the one out of it is known.
+    assert rows["incremental"].to_list() == [5900.0, None, None, 2159.0]
+    for column in STD:
+        assert rows[column].to_list() == [0.0, None, 0.0, 0.0]
+    # Everything else is as without the null.
+    others = pl.col("cumulative").is_not_null() & pl.col("incremental").is_not_null()
+    assert development.filter(~others).height == 2
+    assert development.filter(others)["cumulative"].is_finite().all()
+    # No cash flow in the calendar period of the cell.
+    assert cl.predict_cashflow()["calendar"].min() == 1991
+
+
+@pytest.mark.parametrize("alpha", [0, 1, 2])
+def test_null_latest_value_is_developed_from_the_latest_known_one(raa, alpha):
+    X, y = raa
+    is_link = (pl.col("origin") == 1984) & (pl.col("dev") == 7)
+    weight = X.select(w=pl.when(is_link).then(0.0).otherwise(1.0))["w"]
+    reference = ChainLadder(alpha=alpha).fit(X, y, sample_weight=weight)
+    with pytest.warns(UserWarning, match=NULL_WARNING) as record:
+        cl = ChainLadder(alpha=alpha).fit(X, with_null(y, X, (1984, 7)))
+    message = str(record[0].message)
+    assert "The latest value of the following origin periods is unknown" in message
+    assert message.endswith("since then:\n  {'origin': 1984, 'latest_dev': 6}")
+
+    # The factors are those without the link into the cell.
+    assert_frame_equal(cl.factors_, reference.factors_)
+    assert cl.latest_.filter(origin=1984).row(0) == (1984, 6, 26083.0)
+    factors = cl.factors_.filter(pl.col("dev") >= 7)["f"].to_numpy()
+    result = cl.predict_ultimate(return_std=True)
+    row = result.filter(origin=1984).row(0, named=True)
+    assert row["latest_dev"] == 6
+    assert row["latest"] == 26083.0
+    assert_allclose(row["ultimate"], 26083.0 * factors.prod(), rtol=RTOL)
+    assert_allclose(row["reserve"], row["ultimate"] - 26083.0, rtol=RTOL)
+    # The other origin periods are as with a weight of 0 on the link.
+    others = pl.col("origin") != 1984
+    assert_frame_equal(
+        result.filter(others),
+        reference.predict_ultimate(return_std=True).filter(others),
+    )
+    # One lag more of process and parameter error than from the known value.
+    assert (
+        row["std"]
+        > reference.predict_ultimate(return_std=True).filter(origin=1984)["std"].item()
+    )
+    assert_std_is_the_sum_of_its_parts(result)
+
+    # The cell is predicted, in a calendar period of the past.
+    development = cl.predict_development(return_std=True)
+    cell = development.filter(origin=1984, dev=7).row(0, named=True)
+    assert cell["observed"] is False
+    assert_allclose(cell["cumulative"], 26083.0 * factors[0], rtol=RTOL)
+    assert_allclose(cell["incremental"], 26083.0 * (factors[0] - 1), rtol=RTOL)
+    assert cell["std"] > 0
+    predicted, std = cl.predict(
+        pl.DataFrame({"origin": [1984], "dev": [7]}), return_std=True
+    )
+    assert_allclose(predicted, cell["cumulative"], rtol=RTOL)
+    assert_allclose(std, cell["std"], rtol=RTOL)
+    cashflow = cl.predict_cashflow()
+    assert cashflow["calendar"].to_list() == list(range(1990, 2000))
+    assert_allclose(cashflow["incremental"][0], cell["incremental"], rtol=RTOL)
+    # Latest value plus reserve is the ultimate, and the cash flows add up to
+    # the reserve.
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert (
+        total["latest"].item()
+        == y.filter(X["dev"] + X["origin"] == 1991).sum() - 27067 + 26083
+    )
+    assert_allclose(total["reserve"], total["ultimate"] - total["latest"], rtol=RTOL)
+    assert_allclose(cashflow["incremental"].sum(), total["reserve"], rtol=RTOL)
+
+
+def test_null_latest_value_numbers(raa):
+    """The numbers of the documentation."""
+    X, y = raa
+    cl = fit_with_null(X, with_null(y, X, (1984, 7)))
+    row = cl.predict_ultimate(return_std=True).filter(origin=1984).row(0, named=True)
+    assert_allclose(row["reserve"], 2792.797271, rtol=1e-9)
+    assert_allclose(row["std"], 1792.158766, rtol=1e-9)
+    assert_allclose(cl.predict_cashflow()["incremental"][0], 1146.813387, rtol=1e-9)
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert total["latest"].item() == 160003.0
+    assert_allclose(total["std"], 27356.513445, rtol=1e-9)
+
+
+def test_null_at_the_start_of_an_origin_period(raa):
+    """It is as an origin period whose first cells have no rows."""
+    X, y = raa
+    is_start = (pl.col("origin") == 1983) & (pl.col("dev") <= 2)
+    y_null = X.select(y=pl.when(is_start).then(None).otherwise(y))["y"]
+    cl = fit_with_null(X, y_null)
+    expected = ChainLadder().fit(
+        X.filter(~is_start), y.filter(X.select(~is_start).to_series())
+    )
+    assert_frame_equal(cl.factors_, expected.factors_)
+    assert_frame_equal(cl.links_, expected.links_)
+    for total in (False, True):
+        assert_frame_equal(
+            cl.predict_ultimate(total=total, return_std=True),
+            expected.predict_ultimate(total=total, return_std=True),
+        )
+    rows = cl.predict_development().filter(pl.col("dev") <= 4, origin=1983)
+    assert rows["cumulative"].to_list() == [None, None, 13873.0, 16141.0]
+    assert rows["incremental"].to_list() == [None, None, None, 2268.0]
+
+
+def test_null_at_the_last_lag_does_not_end_the_development_earlier(raa):
+    """The rows define the triangle, also the one of the only cell of a lag."""
+    X, y = raa
+    y_null = with_null(y, X, (1981, 10))
+    with pytest.warns(UserWarning, match="'origin': 1981, 'latest_dev': 9"):
+        cl = ChainLadder().fit(X, y_null)
+    assert cl.factors_["dev"].max() == 9
+    for predict in (cl.predict_ultimate, cl.predict_development, cl.predict_cashflow):
+        with pytest.raises(ValueError, match="needs a development factor") as excinfo:
+            predict()
+        assert "values that its links need are unknown:\n  {'dev': 10}" in str(
+            excinfo.value
+        )
+    # With the factor, every origin period is developed to lag 10.
+    factors = pl.DataFrame({"dev": [10], "f": [1.01]})
+    cl = fit_with_null(X, y_null, factors=factors)
+    expected = ChainLadder(factors=factors).fit(X, y)
+    result, others = cl.predict_ultimate(), pl.col("origin") != 1981
+    assert_frame_equal(
+        result.filter(others), expected.predict_ultimate().filter(others)
+    )
+    assert result.filter(origin=1981).row(0) == pytest.approx(
+        (1981, 9, 18662.0, 18662.0 * 1.01, 186.62)
+    )
+    # A tail starts after the last lag of the rows.
+    with_tail = fit_with_null(X, y_null, factors=factors, tail=1.05)
+    assert with_tail.factors_.filter(source="tail")["dev"].to_list() == [11]
+
+
+def test_null_that_cannot_be_used(raa):
+    X, y = raa
+    cl = ChainLadder()
+    # The future cells of an unpivoted wide triangle.
+    square = X.select("origin").unique().join(X.select("dev").unique(), how="cross")
+    square = square.join(X.with_columns(y=y), on=["origin", "dev"], how="left")
+    square = square.sort("origin", "dev")
+    with pytest.raises(
+        ValueError, match="after the latest diagonal with a known"
+    ) as excinfo:
+        cl.fit(square.drop("y"), square["y"])
+    message = str(excinfo.value)
+    assert "Drop these rows" in message
+    assert "{'origin': 1982, 'dev': 10}" in message
+    assert "... and 40 more" in message
+    # A latest diagonal that is unknown altogether is no diagonal of the triangle.
+    diagonal = [(1981 + i, 10 - i) for i in range(10)]
+    with pytest.raises(ValueError, match="after the latest diagonal with a known"):
+        cl.fit(X, with_null(y, X, *diagonal))
+    with pytest.raises(ValueError, match="after the latest diagonal with a known"):
+        cl.fit(X, pl.Series([None] * X.height, dtype=pl.Float64))
+    # An origin period without any known value.
+    with pytest.raises(ValueError, match="for all cells of the following") as excinfo:
+        cl.fit(X, with_null(y, X, (1990, 1)))
+    assert str(excinfo.value).endswith("drop their rows:\n  {'origin': 1990}")
+    with pytest.raises(ValueError, match="for all cells of the following"):
+        cl.fit(X, with_null(y, X, (1989, 1), (1989, 2)))
+
+
+def test_only_a_polars_series_has_null(raa):
+    """NaN is the result of an invalid computation, not a value that is unknown."""
+    X, y = raa
+    cl = ChainLadder()
+    y_nan = y.to_numpy().copy()
+    y_nan[3] = np.nan
+    for values in (y_nan, pl.Series(y_nan), y_nan.tolist()):
+        with pytest.raises(ValueError, match="y must not contain NaN") as excinfo:
+            cl.fit(X, values)
+        assert "has to be null in a polars Series" in str(excinfo.value)
+        assert "fill_nan(None)" in str(excinfo.value)
+    fit_with_null(X, pl.Series(y_nan).fill_nan(None))
+    with pytest.raises(
+        TypeError, match="y must be numeric, got dtype Object"
+    ) as excinfo:
+        cl.fit(X, [None, *y.to_list()[1:]])
+    assert "has to be null in a polars Series" in str(excinfo.value)
+    masked = np.ma.masked_invalid(y_nan)
+    with pytest.raises(TypeError, match="y must not be a masked array") as excinfo:
+        cl.fit(X, masked)
+    assert "has to be null in a polars Series" in str(excinfo.value)
+    with pytest.raises(TypeError, match="sample_weight must not be a masked array"):
+        cl.fit(X, y, sample_weight=masked)
+    # A weight is never unknown.
+    weight = pl.Series([None, *[1.0] * (X.height - 1)])
+    with pytest.raises(ValueError, match="sample_weight must not contain null, NaN"):
+        cl.fit(X, y, sample_weight=weight)
+
+
+@pytest.mark.parametrize("dtype", [pl.Float32, pl.Int64, pl.Decimal(38, 2)])
+def test_null_in_other_dtypes(raa, dtype):
+    X, y = raa
+    y_null = with_null(y, X, (1984, 3), (1985, 6))
+    expected = fit_with_null(X, y_null)
+    cl = fit_with_null(X, y_null.cast(dtype))
+    assert_frame_equal(cl.factors_, expected.factors_)
+    assert_frame_equal(
+        cl.predict_ultimate(return_std=True).drop("latest"),
+        expected.predict_ultimate(return_std=True).drop("latest"),
+    )
+    assert cl.cells_["value"].null_count() == 2
+    kept = dtype if dtype.is_decimal() else pl.Float64
+    assert cl.cells_.schema["value"] == cl.latest_.schema["latest"] == kept
+    assert cl.latest_.filter(origin=1985)["latest_dev"].item() == 5
+
+
+def test_null_in_one_group_does_not_touch_the_others(two_lobs):
+    X, y = xy(two_lobs)
+    lob, origin = X.row(0)[0], X["origin"].min()
+    is_cell = (
+        (pl.col("lob") == lob) & (pl.col("origin") == origin) & (pl.col("dev") == 2)
+    )
+    y_null = X.select(y=pl.when(is_cell).then(None).otherwise(y))["y"]
+    with pytest.warns(UserWarning, match=NULL_WARNING) as record:
+        cl = ChainLadder(group_by="lob").fit(X, y_null)
+    assert f"{{'lob': '{lob}', 'origin': {origin}, 'dev': 2}}" in str(record[0].message)
+    expected = ChainLadder(group_by="lob").fit(X, y)
+    other = pl.col("lob") != lob
+    assert_frame_equal(cl.factors_.filter(other), expected.factors_.filter(other))
+    assert_frame_equal(
+        cl.predict_ultimate(return_std=True).filter(other),
+        expected.predict_ultimate(return_std=True).filter(other),
+    )
+    assert cl.factors_.filter(~other)["n_links"].sum() == (
+        expected.factors_.filter(~other)["n_links"].sum() - 2
+    )
 
 
 # ----------------------------------------------------------------------------

@@ -507,7 +507,7 @@ def test_scorer_incremental(backtest, two_lobs):
     )
     # Cells beyond the end of development are refused, as in `predict`.
     beyond = pl.DataFrame({"lob": ["motor"], "origin": [3], "dev": [11]})
-    with pytest.raises(ValueError, match="cells that the estimator cannot predict"):
+    with pytest.raises(ValueError, match="neither in the training data nor between"):
         scorer(cl, beyond, [1.0])
     # The second diagonal alone lacks the actual values of the first.
     with pytest.raises(ValueError, match="previous cell is neither in X nor in the"):
@@ -523,6 +523,8 @@ def test_scorer_incremental_on_training_cells(taylor_ashe):
     assert scorer(cl, X.cast(pl.UInt8), y) == 0
     scorer = make_scorer(lambda y_true, y_pred: y_true.sum(), scale="incremental")
     assert_allclose(scorer(cl, X, y), -cl.latest_["latest"].sum())
+    # The actual previous value is that of X, where X has the previous cell.
+    assert_allclose(scorer(cl, X, 2 * y), -2 * cl.latest_["latest"].sum())
 
 
 @pytest.mark.parametrize(
@@ -668,7 +670,7 @@ def test_scorer_errors(backtest):
 
     scorer = make_scorer(mean_absolute_error, group_by="lob", scale="incremental")
     with pytest.raises(
-        TypeError, match="needs an estimator with the method predict_dev"
+        TypeError, match="needs an estimator of this package, which has the training"
     ):
         scorer(OnlyPredict(), X_test, y_test)
     # The cumulative scale only needs `predict`.
@@ -975,3 +977,288 @@ def test_cross_val_score_and_cross_validate(taylor_ashe):
     # The default scorer of a regressor works as well: R^2 of the cumulative claims.
     scores = cross_val_score(ChainLadder(), X, y, cv=cv)
     assert ((scores > 0.9) & (scores < 1)).all()
+
+
+# ----------------------------------------------------------------------------
+# Values that are unknown (null)
+# ----------------------------------------------------------------------------
+def _with_null(y, X, is_cell):
+    return X.select(y=pl.when(is_cell).then(None).otherwise(y))["y"]
+
+
+@pytest.mark.parametrize("diagonals", ["calendar", "group"])
+def test_splits_of_triangles_with_unknown_values(diagonals):
+    """Every training set can be fitted, and every test cell can be compared."""
+    n_splits, n_left_out, n_dropped, n_nothing = 0, 0, 0, 0
+    for seed in range(40):
+        rng = np.random.default_rng(seed)
+        df = _ragged_triangles(rng)
+        X = df.drop("claims")
+        y = _with_null(df["claims"], X, pl.Series(rng.random(df.height) < 0.2))
+        for params in ({"n_splits": 1}, {"n_splits": 2, "test_size": 2}):
+            cv = DiagonalSplit(**params, group_by="lob", diagonals=diagonals)
+            try:
+                splits = list(cv.split(X, y))
+                without_values = list(cv.split(X))
+            except ValueError as error:
+                assert "has an empty training or test set" in str(error)
+                continue
+            for (train, test), (all_rows, larger) in zip(
+                splits, without_values, strict=True
+            ):
+                n_splits += 1
+                assert np.isin(train, all_rows).all()
+                assert not np.isin(test, train).any()
+                # Rows that the training set leaves out are rows without value
+                # of the test set.
+                dropped = test[np.isin(test, all_rows)]
+                assert y[dropped].null_count() == len(dropped)
+                n_dropped += len(dropped)
+                is_known = y[test].is_not_null().to_numpy()
+                n_left_out += len(larger) - is_known.sum()
+                assert np.isin(test[is_known], larger).all()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    cl = ChainLadder(group_by="lob").fit(X[train], y[train])
+                assert np.isfinite(cl.predict(X[test[is_known]])).all()
+                # The scorers leave the cells without value out.
+                for scale in ("cumulative", "incremental"):
+                    scorer = make_scorer(mean_squared_error, scale=scale)
+                    try:
+                        assert np.isfinite(scorer(cl, X[test], y[test]))
+                    except ValueError as error:
+                        assert scale == "incremental"
+                        assert "there is nothing to score" in str(error)
+                        n_nothing += 1
+                    assert scorer(cl, X[train], y[train]) == 0
+    # Guard against a test that tests nothing.
+    assert n_splits > 40
+    assert n_left_out > 40
+    assert n_dropped > 20
+    assert n_nothing < n_splits / 4
+
+
+def test_diagonal_split_with_a_diagonal_that_is_unknown(raa):
+    """A training set that ends on it is the triangle as at the diagonal before."""
+    X, y = raa
+    position = X["origin"] + X["dev"]
+    y_null = _with_null(y, X, position == 1988)
+    cv = DiagonalSplit(n_splits=3)
+    sizes = [(len(train), len(test)) for train, test in cv.split(X)]
+    assert sizes == [(28, 6), (36, 7), (45, 8)]
+    splits = list(cv.split(X, y_null))
+    known = [(len(train), y_null[test].count()) for train, test in splits]
+    assert known == [(21, 4), (36, 5), (45, 8)]
+    # The first training set ends on the unknown diagonal. It leaves it out,
+    # and with it the origin period that has no other cell.
+    train, test = splits[0]
+    assert (position[train] < 1988).all()
+    cl = ChainLadder().fit(X[train], y_null[train])
+    expected = ChainLadder().fit(X.filter(position < 1988), y.filter(position < 1988))
+    assert_frame_equal(cl.factors_, expected.factors_)
+    # These 7 cells are rows without value of the test set instead.
+    is_known = y_null[test].is_not_null()
+    assert sorted(position[test].filter(~is_known)) == [1988] * 7
+    # The test cells are predicted over two lags, as far as there are factors.
+    cells = X[test].filter(is_known)
+    assert cells.rows() == [(1983, 6), (1984, 5), (1985, 4), (1986, 3)]
+    assert_allclose(cl.predict(cells), expected.predict(cells))
+    scorer = make_scorer(mean_absolute_error)
+    assert_allclose(
+        scorer(cl, X[test], y_null[test]),
+        -np.abs(cl.predict(cells) - y_null[test].filter(is_known).to_numpy()).mean(),
+    )
+    # None of their increments is known.
+    scorer = make_scorer(mean_absolute_error, scale="incremental")
+    with pytest.raises(ValueError, match="there is nothing to score"):
+        scorer(cl, X[test], y_null[test])
+    # The second one has the diagonal within the triangle, where it leaves the
+    # lags 7 and 8 without a link.
+    train, test = splits[1]
+    assert y_null[test].null_count() == 0
+    with pytest.warns(UserWarning, match="y contains null") as record:
+        cl = ChainLadder().fit(X[train], y_null[train])
+    assert "7 cell(s)" in str(record[0].message)
+    assert "latest value of the following" not in str(record[0].message)
+    assert cl.factors_["dev"].to_list() == [2, 3, 4, 5, 6]
+    assert X[test]["dev"].to_list() == [6, 5, 4, 3, 2]
+    # The increments only need the factors of the cells that are compared.
+    assert np.isfinite(scorer(cl, X[test], y_null[test]))
+    with pytest.raises(ValueError, match="needs a development factor"):
+        cl.predict_development()
+
+    # A test set of unknown values has nothing to compare.
+    with pytest.raises(ValueError, match="Split 1 of 3 has an empty test set") as e:
+        list(cv.split(X, _with_null(y, X, position == 1989)))
+    assert "values of all its cells are unknown" in str(e.value)
+    # With two diagonals per test set after it, the second one has increments.
+    cv = DiagonalSplit(n_splits=1, test_size=3)
+    train, test = next(iter(cv.split(X, y_null)))
+    assert (position[train] < 1988).all()
+    assert sorted(position[test].filter(y_null[test].is_null())) == [1988] * 7
+    cl = ChainLadder().fit(X[train], y_null[train])
+    count = lambda y_true, y_pred: len(y_true)
+    # 4, 3 and 2 cells of the diagonals have a factor for every lag.
+    for scale, n_cells in (("cumulative", 9), ("incremental", 5)):
+        scorer = make_scorer(count, scale=scale, greater_is_better=True)
+        assert scorer(cl, X[test], y_null[test]) == n_cells
+
+
+def test_diagonal_split_tests_an_origin_period_with_unknown_latest_value(raa):
+    """It is developed from its latest known value, so its cells are tested."""
+    X, y = raa
+    is_cell = (pl.col("origin") == 1984) & (pl.col("dev") == 6)
+    y_null = _with_null(y, X, is_cell)
+    cv = DiagonalSplit(n_splits=1)
+    (train, test), (_, expected) = (
+        next(iter(cv.split(X, y_null))),
+        next(iter(cv.split(X))),
+    )
+    assert_array_equal(test, expected)
+    assert (1984, 7) in X[test].rows()
+    assert y_null[train].null_count() == 1
+    with pytest.warns(UserWarning, match="'origin': 1984, 'latest_dev': 5"):
+        cl = ChainLadder().fit(X[train], y_null[train])
+    factors = cl.factors_.filter(pl.col("dev").is_in([6, 7]))["f"].to_numpy()
+    cell = pl.DataFrame({"origin": [1984], "dev": [7]})
+    assert_allclose(cl.predict(cell), 23425.0 * factors.prod())
+    # At zero, it cannot be developed, as an origin period with a latest zero.
+    is_zero = (pl.col("origin") == 1984) & (pl.col("dev") <= 5)
+    y_zero = X.select(y=pl.when(is_zero).then(0.0).otherwise(y_null))["y"]
+    _, test = next(iter(cv.split(X, y_zero)))
+    assert (1984, 7) not in X[test].rows()
+
+
+def test_scorer_leaves_out_cells_that_are_unknown(backtest):
+    cl, X_test, y_test, frame = backtest
+    unknown = pl.Series(np.arange(X_test.height) % 4 == 1)
+    y_null = X_test.select(y=pl.when(unknown).then(None).otherwise(y_test))["y"]
+    known = frame.filter(~unknown)
+    error = (known["actual"] - known["predicted"]).abs()
+
+    scorer = make_scorer(mean_absolute_error)
+    assert_allclose(scorer(cl, X_test, y_null), -error.mean())
+    assert scorer(cl, X_test, y_null) == scorer(
+        cl, X_test.filter(~unknown), y_test.filter(~unknown)
+    )
+    # Before the values are summed.
+    scorer = make_scorer(mean_absolute_error, by=[])
+    assert_allclose(
+        scorer(cl, X_test, y_null),
+        -abs(known["actual"].sum() - known["predicted"].sum()),
+    )
+    # The latest cell of an origin period is its latest one with a known value.
+    scorer = make_scorer(mean_absolute_error, cells="latest")
+    latest = known.filter(pl.col("dev") == pl.col("dev").max().over("lob", "origin"))
+    assert latest.height < frame.select("lob", "origin").n_unique()
+    assert_allclose(
+        scorer(cl, X_test, y_null),
+        -(latest["actual"] - latest["predicted"]).abs().mean(),
+    )
+    # With the weights of the remaining cells.
+    weight = np.arange(1.0, X_test.height + 1)
+    scorer = make_scorer(mean_absolute_error, weighted=True)
+    assert_allclose(
+        scorer(cl, X_test, y_null, sample_weight=weight),
+        -np.average(error, weights=weight[~unknown.to_numpy()]),
+    )
+    scorer = make_scorer(mean_absolute_error)
+    nothing = pl.Series([None] * X_test.height, dtype=pl.Float64)
+    for scale in ("cumulative", "incremental"):
+        scorer = make_scorer(mean_absolute_error, scale=scale)
+        with pytest.raises(ValueError, match="No cell of X has a known actual value"):
+            scorer(cl, X_test, nothing)
+    with pytest.raises(ValueError, match="y must not contain NaN or infinite"):
+        scorer(cl, X_test, y_null.fill_null(float("nan")))
+
+
+def test_scorer_incremental_needs_both_values(raa):
+    """An increment is unknown if its value or the previous one is unknown."""
+    X, y = raa
+    is_cell = lambda origin, dev: (pl.col("origin") == origin) & (pl.col("dev") == dev)
+    # An unknown latest training value, an unknown value in the test set, and
+    # one within the training set.
+    y_null = _with_null(y, X, is_cell(1984, 5) | is_cell(1985, 5) | is_cell(1982, 3))
+    # The test set without regard to the values.
+    train, test = next(iter(DiagonalSplit(1, test_size=2).split(X)))
+    with pytest.warns(UserWarning, match="y contains null"):
+        cl = ChainLadder().fit(X[train], y_null[train])
+    X_test, y_test = X[test], y_null[test]
+
+    scorer = make_scorer(mean_absolute_error, scale="incremental")
+    actual = to_incremental(X.with_columns(actual=y_null), "actual")
+    predicted = cl.predict_development().select(
+        "origin", "dev", predicted="incremental"
+    )
+    compared = (
+        X_test.join(actual, on=["origin", "dev"], how="left")
+        .join(predicted, on=["origin", "dev"], how="left")
+        .filter(pl.col("actual").is_not_null())
+    )
+    # Left out: (1984, 6) after the training cell, (1985, 5) and (1985, 6).
+    left_out = X_test.join(compared, on=["origin", "dev"], how="anti")
+    assert left_out.sort("origin", "dev").rows() == [(1984, 6), (1985, 5), (1985, 6)]
+    assert compared["predicted"].null_count() == 0
+    assert_allclose(
+        scorer(cl, X_test, y_test),
+        -(compared["actual"] - compared["predicted"]).abs().mean(),
+    )
+    # On the cumulative scale, only the cell itself is left out.
+    count = make_scorer(lambda y_true, y_pred: len(y_true), greater_is_better=True)
+    assert count(cl, X_test, y_test) == X_test.height - 1
+    # A previous cell that is no row at all is still an error.
+    second = X_test["origin"] + X_test["dev"] == 1991
+    with pytest.raises(ValueError, match="previous cell is neither in X nor in the"):
+        scorer(cl, X_test.filter(second), y_test.filter(second))
+
+    # On the training cells, the increments around an unknown value are left
+    # out: 3 unknown cells, of which the latest one has no cell after it.
+    X_train, y_train = X[train], y_null[train]
+    count = make_scorer(
+        lambda y_true, y_pred: len(y_true), scale="incremental", greater_is_better=True
+    )
+    assert count(cl, X_train, y_train) == X_train.height - 3
+    assert scorer(cl, X_train, y_train) == 0
+    assert make_scorer(mean_absolute_error)(cl, X_train, y_train) == 0
+    # A value where the training data has none cannot be compared with anything.
+    for scale in ("incremental", "cumulative"):
+        with pytest.raises(ValueError, match="whose value is unknown") as e:
+            make_scorer(mean_absolute_error, scale=scale)(cl, X_train, y[train])
+        assert "{'origin': 1982, 'dev': 3}" in str(e.value)
+
+
+@pytest.mark.parametrize("scale", ["cumulative", "incremental"])
+def test_grid_search_on_a_triangle_with_unknown_values(raa, scale):
+    X, y = raa
+    position = X["origin"] + X["dev"]
+    is_cell = lambda origin, dev: (pl.col("origin") == origin) & (pl.col("dev") == dev)
+    # Within the triangle, in a test set, and for the cumulative scale a whole
+    # diagonal: the increments of the next one are unknown.
+    unknown = is_cell(1984, 3) | is_cell(1985, 5)
+    if scale == "cumulative":
+        unknown = unknown | (position == 1988)
+    y_null = _with_null(y, X, unknown)
+    search = GridSearchCV(
+        ChainLadder(),
+        {"alpha": [0, 1, 2]},
+        cv=DiagonalSplit(n_splits=3),
+        scoring=make_scorer(mean_gamma_deviance, cells="latest")
+        if scale == "cumulative"
+        else make_scorer(mean_squared_error, scale=scale),
+        return_train_score=True,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        search.fit(X, y_null)
+    # One warning per fit with a null in its training set, none of them fails.
+    assert {str(w.message)[:18] for w in caught} == {"y contains null, i"}
+    assert np.isfinite(search.cv_results_["mean_test_score"]).all()
+    assert_allclose(search.cv_results_["mean_train_score"], 0, atol=1e-12)
+    with pytest.warns(UserWarning, match="y contains null"):
+        expected = ChainLadder(**search.best_params_).fit(X, y_null)
+    assert_frame_equal(search.best_estimator_.factors_, expected.factors_)
+    # The default score leaves out the cells without value as well.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        scores = cross_val_score(ChainLadder(), X, y_null, cv=DiagonalSplit(n_splits=3))
+    assert ((scores > 0) & (scores < 1)).all()

@@ -187,12 +187,15 @@ def reference_chain_ladder(
     dictionaries. Origin periods may start and end at any lag, and a weight of
     zero excludes a link. Values may be zero, but not negative: a link from
     zero to zero is not used, and one from zero to another value enters the
-    factor for alpha = 1 and sigma for alpha = 2.
+    factor for alpha = 1 and sigma for alpha = 2. A value of None is unknown:
+    the links into and out of its cell are not used, and an origin period is
+    developed from its latest known value.
 
     Parameters
     ----------
     cells : sequence of tuples (origin, lag, value, weight)
-        The observed cells. The weight belongs to the link into the cell.
+        The cells. The weight belongs to the link into the cell. Every origin
+        period needs a value that is not None.
     alpha : float
         Variance exponent.
 
@@ -223,6 +226,7 @@ def reference_chain_ladder(
             (row[lag - 1][0], row[lag][0], row[lag][1])
             for row in observed.values()
             if lag in row and lag - 1 in row and row[lag][1] > 0
+            if row[lag][0] is not None and row[lag - 1][0] is not None
         ]
         positive = [link for link in links if link[0] > 0]
         from_zero = [
@@ -267,7 +271,10 @@ def reference_chain_ladder(
             )
 
     origins = sorted(observed)
-    latest = {origin: max(observed[origin]) for origin in origins}
+    latest = {
+        origin: max(lag for lag, (v, _) in observed[origin].items() if v is not None)
+        for origin in origins
+    }
     mean = {origin: observed[origin][latest[origin]][0] for origin in origins}
     has_mean = dict.fromkeys(origins, True)
     has_variance = dict.fromkeys(origins, True)

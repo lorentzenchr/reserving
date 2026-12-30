@@ -588,6 +588,14 @@ following `test_size` diagonals.
   period at zero. Such cells cannot rank the models, and no relative metric is
   defined for them. Without this rule, a single origin period without claims
   in a truncated triangle turns the score of all candidates into NaN.
+- A cell whose value is unknown, i.e. null in `y`, stays in the test set as a
+  row without value. The scorer leaves it out, and needs it to tell that the
+  increment of the next cell is unknown as well: without the row, a previous
+  value that is unknown looks like a previous cell that was not passed, which
+  is an error. A training set leaves out the rows that `fit` refuses, i.e. a
+  latest diagonal that is unknown altogether. They are rows without value of
+  the test set instead. The scorers of scikit-learn fail on such rows, so the
+  estimators have a `score` that leaves them out.
 - Late lags are estimated from few links in the truncated triangles, and a
   single 10 × 10 triangle gives a noisy score. Cross-validation is most
   convincing across many groups.
@@ -1006,7 +1014,7 @@ release. Only skops was tried in the prototype.
 
 | Function | Purpose |
 |---|---|
-| `validate_triangle(df, ...)` | Raise early on duplicate cells, nulls, non-integer or non-consecutive lags, and origins that end before the latest diagonal |
+| `validate_triangle(df, ...)` | Raise early on duplicate cells, nulls in the key columns, non-integer or non-consecutive lags, origins that end before the latest diagonal, and unknown values after the latest known diagonal |
 | `triangle_summary(df, ...)` | One row per triangle with its size and what is wrong with it, to find the triangles that cannot be fitted among many |
 | `to_wide(df, ...)` / `to_long(df, ...)` | Display as a triangle, and read triangles from spreadsheets |
 | `link_ratios(df, ...)` | Add previous value and link ratio per row |
@@ -1081,6 +1089,26 @@ in one polars query for all groups. All output frames carry the group columns.
   2.2e-14 for Float64 and 1.2e-5 for Float32. Integer and decimal dtypes are
   exact, so there only zero is zero. The limit is relative, so the unit of the
   data does not matter, and it is no parameter;
+- a value of null in `y`: the value of the cell is unknown. The rows keep
+  defining the shape of the triangle, and the values say what is known. A link
+  needs both of its values, so the links into and out of the cell are left
+  out. This is not a weight of 0, which belongs to one link and keeps the
+  value. An origin period is projected from its latest known value, which is
+  what `latest_` holds, and the reserve is the ultimate minus this value, so
+  that latest value plus reserve stays the ultimate. A cell before it is not
+  predicted: the forward projection would ignore the later values of the
+  origin period, and a number can be added later, but not changed. The end
+  of development follows from the rows, so an unknown value at the last lag
+  does not end it earlier. `fit` warns and names the cells, because a null
+  from a join or pivot mostly stands for a period without claims. Three
+  cases raise: a null after the latest diagonal with a known value of its
+  group, which is what the future cells of an unpivoted wide triangle look
+  like; an origin period without any known value; and NaN, which is the
+  result of an invalid computation and only looks like a missing value. A
+  missing row stays an error, so null is the only way to declare a value as
+  unknown. For the same reason, `to_cumulative` refuses a null increment, and
+  `to_incremental` returns null for the two increments next to an unknown
+  value instead of taking it as zero;
 - the dtype of `y`: the estimation runs in Float64, whatever the dtype. A
   decimal `y` is exact and stays as it is in `cells_` and `latest_`, and so in
   the column `latest` of `predict_ultimate`: the observed claims and their
@@ -1089,8 +1117,9 @@ in one polars query for all groups. All output frames carry the group columns.
   data as small as a triangle;
 - a lag without any link with positive weight that starts from a positive
   value: no factor, and an error when a
-  prediction needs it. The end of development is the later of the last observed
-  lag and the last lag with a factor, so this includes the last lags.
+  prediction needs it. The end of development is the later of the last lag of
+  the training cells and the last lag with a factor, so this includes the last
+  lags.
   `predict(X)` only fails for the cells of `X` that need the missing factor,
   the methods without `X` fail if any origin needs it;
 - a group without any factor at all: error in `fit`, because every prediction
@@ -1110,8 +1139,8 @@ in one polars query for all groups. All output frames carry the group columns.
 - an origin in `X` at prediction time that was not in the training data: error.
 
 *Open:* consider a parameter that states the expected last lag. Today the end
-of development is derived from the data, as the later of the last observed lag
-and the last lag with a factor. Stating it would make the end explicit, would
+of development is derived from the data, as the later of the last lag of the
+training cells and the last lag with a factor. Stating it would make the end explicit, would
 tell whether a young triangle is fully developed, and would detect an old
 origin period whose latest cells are missing, which the rule of the latest
 diagonal cannot see.

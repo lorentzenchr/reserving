@@ -28,6 +28,7 @@ from reserving._validation import (
     check_diagonals,
     check_key_columns,
     check_origin_length,
+    drop_unusable_unknown,
     machine_epsilon,
     zero_rounding_errors,
 )
@@ -112,6 +113,19 @@ class DiagonalSplit:
     it. Its cells are therefore not tested. Truncated triangles have such
     origin periods more often than the full one.
 
+    A cell whose value is unknown, i.e. null in `y`, cannot be compared. It
+    stays in the test set as a row without value, so that a scorer can tell
+    that the increment of the next cell is unknown as well. The scorers of
+    [`make_scorer`][reserving.make_scorer] and the method `score` of the
+    estimators leave such cells out, the scorers of scikit-learn fail on them.
+    In a training set, an unknown value can lie on the latest diagonal, where
+    `fit` refuses it if the whole diagonal is unknown, as for an origin period
+    without any known value. The training sets leave these rows out, they are
+    rows without value of the test set instead. An origin period with an
+    unknown latest value is developed from its latest known value, so its
+    test cells are predicted over more lags than those of the other origin
+    periods.
+
     The splitter does not see the `sample_weight` of `fit`. If weights of 0
     exclude all link ratios of a development lag in a training set, the test
     cells that need its factor cannot be predicted.
@@ -187,7 +201,8 @@ class DiagonalSplit:
         y : array-like of shape (n_cells,) or None, default=None
             Cumulative values of the cells. If given, a test set leaves out
             the cells that cannot be developed from the values of the training
-            set, see the description of the class.
+            set, and null stands for a value that is unknown, see the
+            description of the class.
         groups : object
             Ignored, present for compatibility with scikit-learn. Independent
             triangles are identified by the parameter `group_by`.
@@ -235,7 +250,7 @@ class DiagonalSplit:
         if y is None:
             cells = cells.with_columns(_value=pl.lit(1.0))
         else:
-            value = as_float_series(y, name="y", length=X.height)
+            value = as_float_series(y, name="y", length=X.height, allow_null=True)
             cells = cells.with_columns(_value=value)
             epsilon = machine_epsilon(y)
         latest = to_int(cells["_position"].max())
@@ -247,20 +262,45 @@ class DiagonalSplit:
                 keys,
                 column="_value",
                 epsilon=epsilon,
-            ).sort(keys.cell)
-            test = cells.filter(
-                (pl.col("_position") > cut)
-                & (pl.col("_position") <= cut + self.test_size)
             )
+            # Also as `fit` sees it: the triangle ends at its latest diagonal
+            # with a known value, and every origin period has a known value.
+            within = train
+            train = drop_unusable_unknown(
+                train, keys, column="_value", position=pl.col("_position")
+            ).sort(keys.cell)
+            # A cell whose value is unknown cannot be compared. It stays in the
+            # test set as a row without value, as do the rows that the training
+            # set leaves out: a scorer needs them to tell that the increment of
+            # the next cell is unknown as well.
+            in_test = (pl.col("_position") > cut) & (
+                pl.col("_position") <= cut + self.test_size
+            )
+            unknown = pl.concat(
+                [
+                    cells.filter(in_test & pl.col("_value").is_null()),
+                    within.join(train, on="_row", how="anti"),
+                ]
+            )
+            test = cells.filter(in_test & pl.col("_value").is_not_null())
+            if test.height == 0 and cells.filter(in_test).height > 0:
+                msg = (
+                    f"Split {self.n_splits - split + 1} of {self.n_splits} has an "
+                    "empty test set, because the values of all its cells are "
+                    "unknown, i.e. null in y. Choose n_splits and test_size such "
+                    "that every test set has a diagonal with known values."
+                )
+                raise ValueError(msg)
             # Lags that are the target of a link of the training set that
             # starts from a positive value, i.e. that get a development factor.
+            # A link needs both of its values.
             # `_run` numbers the runs of consecutive lags: a cell can be
             # predicted if all lags from the one after the latest training cell
             # of its origin period up to its own lag have a factor, i.e. if
             # both are in the same run.
             previous = over(pl.col("_value").shift(1), keys.series)
             reached = (
-                train.filter(previous > 0)
+                train.filter((previous > 0) & pl.col("_value").is_not_null())
                 .select(*keys.groups, pl.col(keys.dev).cast(pl.Int64))
                 .unique()
                 .sort(keys.lag)
@@ -271,9 +311,11 @@ class DiagonalSplit:
             # A group without any factor cannot be fitted. It is left out.
             if keys.groups:
                 train = train.join(reached, on=keys.groups, how="semi")
-            # An origin period at zero or below cannot be developed by a factor.
+            # An origin period is developed from its latest known value. At
+            # zero or below, it cannot be developed by a factor.
             starts = (
-                train.group_by(keys.series)
+                train.filter(pl.col("_value").is_not_null())
+                .group_by(keys.series)
                 .agg(
                     _next=pl.col(keys.dev).cast(pl.Int64).max() + 1,
                     _latest=pl.col("_value").last(),
@@ -303,9 +345,10 @@ class DiagonalSplit:
                     f"for n_splits={self.n_splits} and test_size={self.test_size}."
                 )
                 raise ValueError(msg)
+            test_rows = pl.concat([test["_row"], unknown["_row"]]).sort()
             yield (
                 train["_row"].to_numpy().astype(np.intp),
-                test["_row"].to_numpy().astype(np.intp),
+                test_rows.to_numpy().astype(np.intp),
             )
 
     def _align(self, cells: pl.DataFrame, keys: Keys) -> pl.DataFrame:
@@ -436,16 +479,26 @@ class _TriangleScorer:
             raise ValueError(msg)
         extra = [c for c in by or [] if c not in keys.cell]
         frame = X.select(*keys.cell, *extra).with_columns(
-            _actual=as_float_series(y, name="y", length=X.height)
+            _actual=as_float_series(y, name="y", length=X.height, allow_null=True)
         )
         if self.weighted:
             frame = frame.with_columns(_weight=self._check_weight(sample_weight, X))
+        # A cell whose actual value is unknown (null) cannot be compared.
+        is_known = pl.col("_actual").is_not_null()
         if self.scale == "cumulative":
-            frame = frame.with_columns(
-                _predicted=pl.Series(estimator.predict(X), dtype=pl.Float64)
+            known = frame.get_column("_actual").is_not_null()
+            frame = frame.filter(known).with_columns(
+                _predicted=pl.Series(
+                    estimator.predict(X.filter(known)), dtype=pl.Float64
+                )
             )
         else:
-            frame = _with_increments(frame, estimator, keys)
+            frame = _with_increments(frame, X, estimator, keys).filter(is_known)
+        if frame.height == 0:
+            msg = (
+                "No cell of X has a known actual value in y, there is nothing to score."
+            )
+            raise ValueError(msg)
         if self.cells == "latest":
             frame = frame.filter(
                 pl.col(keys.dev) == over(pl.col(keys.dev).max(), keys.series)
@@ -520,65 +573,69 @@ def _accepts_sample_weight(metric: Callable) -> bool:
     return any(p.name == "sample_weight" or p.kind is p.VAR_KEYWORD for p in parameters)
 
 
-def _with_increments(frame: pl.DataFrame, estimator: Any, keys: Keys) -> pl.DataFrame:
+def _with_increments(
+    frame: pl.DataFrame, X: pl.DataFrame, estimator: Any, keys: Keys
+) -> pl.DataFrame:
     """Replace the actual cumulative values by increments and add predicted ones.
 
     The increment of a cell is its value minus the value of the previous lag.
     The actual previous value is taken from `frame` if the previous cell is one
     of its rows, otherwise from the training data of the estimator. The first
     cell of an origin period has no previous cell, its increment is its value.
+
+    An actual increment is null if the value of the cell or of the previous
+    one is unknown, i.e. null in `frame` or in the training data. Only the
+    cells with a known value are predicted, so that missing factors elsewhere
+    do not matter.
+
+    Parameters
+    ----------
+    frame : polars.DataFrame
+        The key columns and `_actual` for the rows of `X`.
+    X : polars.DataFrame
+        The cells as the scorer received them, for `predict`.
     """
-    if not callable(getattr(estimator, "predict_development", None)):
+    if getattr(estimator, "cells_", None) is None:
         msg = (
-            "scale='incremental' needs an estimator with the method "
-            f"predict_development, got {type(estimator).__name__}."
+            "scale='incremental' needs an estimator of this package, which has "
+            f"the training cells in the attribute cells_, got {type(estimator).__name__}."
         )
         raise TypeError(msg)
-    development = estimator.predict_development()
-    schema = development.schema
+    cells = estimator.cells_
+    known = frame.get_column("_actual").is_not_null()
+    cumulative = np.full(frame.height, np.nan)
+    cumulative[known.to_numpy()] = estimator.predict(X.filter(known))
     # Group columns as in the training data. Origin and lag as Int64, because
     # the previous lag of an unsigned integer could underflow.
     as_int = [pl.col(keys.origin).cast(pl.Int64), pl.col(keys.dev).cast(pl.Int64)]
-    development = development.with_columns(as_int)
     groups = cast_keys(
         frame,
-        {c: schema[c] for c in keys.groups},
+        {c: cells.schema[c] for c in keys.groups},
         name="X",
         reference="the training data",
     )
-    frame = frame.with_columns(*groups, *as_int)
-    frame = join(
-        frame,
-        development.select(*keys.cell, _predicted="incremental"),
-        on=keys.cell,
-    )
-    unknown = frame.filter(pl.col("_predicted").is_null())
-    if unknown.height > 0:
-        msg = (
-            "X contains cells that the estimator cannot predict:"
-            f"{describe_rows(unknown.select(keys.cell).sort(keys.cell))}"
-        )
-        raise ValueError(msg)
-
-    previous = frame.select(*keys.series, pl.col(keys.dev) - 1)
-    for name, source in (
-        ("_in_x", frame.select(*keys.cell, _in_x="_actual")),
-        (
-            "_in_training",
-            development.filter("observed").select(
-                *keys.cell, _in_training="cumulative"
-            ),
-        ),
-        ("_exists", development.select(*keys.cell, _exists=pl.lit(value=True))),
-    ):
-        previous = join(previous, source, on=keys.cell)
-        frame = frame.with_columns(previous[name])
     frame = frame.with_columns(
-        _previous=pl.when(pl.col("_exists").is_null())
-        .then(0.0)
-        .otherwise(pl.coalesce("_in_x", "_in_training"))
+        *groups, *as_int, _cumulative=pl.Series(cumulative).fill_nan(None)
     )
-    unknown = frame.filter(pl.col("_previous").is_null())
+    # The cells of the training data, with null for a value that is unknown.
+    yes = pl.lit(value=True)
+    training = cells.select(
+        *keys.groups, *as_int, _in_training=pl.col("value").cast(pl.Float64), _row=yes
+    )
+    first = training.group_by(keys.series).agg(_first=pl.col(keys.dev).min())
+    frame = join(frame, first, on=keys.series)
+    in_x = frame.select(
+        *keys.cell, _in_x="_actual", _x_row=yes, _x_cumulative="_cumulative"
+    )
+    previous = frame.select(*keys.series, pl.col(keys.dev) - 1)
+    for source in (in_x, training):
+        previous = join(previous, source, on=keys.cell)
+        frame = frame.with_columns(previous.select(pl.exclude(keys.cell)))
+    has_previous = pl.col(keys.dev) > pl.col("_first")
+    is_known = pl.col("_actual").is_not_null()
+    unknown = frame.filter(
+        is_known & has_previous & pl.col("_x_row").is_null() & pl.col("_row").is_null()
+    )
     if unknown.height > 0:
         msg = (
             "The actual increment needs the actual value of the previous lag. "
@@ -587,8 +644,24 @@ def _with_increments(frame: pl.DataFrame, estimator: Any, keys: Keys) -> pl.Data
             f"{describe_rows(unknown.select(keys.cell).sort(keys.cell))}"
         )
         raise ValueError(msg)
-    return frame.with_columns(_actual=pl.col("_actual") - pl.col("_previous")).drop(
-        "_previous", "_in_x", "_in_training", "_exists"
+    # A previous cell of the training data is predicted by its value.
+    return frame.with_columns(
+        _actual=pl.col("_actual")
+        - pl.when(has_previous)
+        .then(pl.coalesce("_in_x", "_in_training"))
+        .otherwise(0.0),
+        _predicted=pl.col("_cumulative")
+        - pl.when(has_previous)
+        .then(pl.coalesce("_x_cumulative", "_in_training"))
+        .otherwise(0.0),
+    ).drop(
+        "_cumulative",
+        "_first",
+        "_in_x",
+        "_x_row",
+        "_x_cumulative",
+        "_in_training",
+        "_row",
     )
 
 
@@ -688,6 +761,11 @@ def make_scorer(
     Training cells are predicted by their observed value. A score on training
     data, e.g. with ``return_train_score=True``, is therefore always perfect and
     carries no information.
+
+    A cell whose actual value is unknown, i.e. null in `y`, is left out of the
+    comparison. On the incremental scale, this also holds for a cell whose
+    previous actual value is unknown. ``cells="latest"`` then takes the latest
+    of the remaining cells of every origin period.
 
     **Weights.** The weights of this package describe the link ratios in the
     estimation of the factors: the weight on a row belongs to the step into

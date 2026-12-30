@@ -207,7 +207,7 @@ def test_start_does_not_change_the_end_of_development(taylor_ashe):
     weight = X.select(pl.when(dev=10).then(0.0).otherwise(1.0)).to_series()
     cl = ChainLadder().fit(X, y, sample_weight=weight)
     assert cl.factors_.filter(dev=10)["f"].item() is None
-    match = r"has none or it cannot be estimated:\n  {'dev': 10}"
+    match = r"has none or it cannot be estimated.*:\n  {'dev': 10}"
     starts = (
         {},
         {"as_of": 9},
@@ -231,6 +231,130 @@ def test_start_does_not_change_the_end_of_development(taylor_ashe):
     # The first origin period has reached the end of development.
     first = cl.latest_.filter(origin=1)
     assert cl.predict_ultimate(latest=first)["reserve"].to_list() == [0.0]
+
+
+# ----------------------------------------------------------------------------
+# Values that are unknown (null in y)
+# ----------------------------------------------------------------------------
+def with_null(X, y, cells):
+    """`y` with null in the given cells (origin, dev)."""
+    is_null = pl.any_horizontal(
+        (pl.col("origin") == origin) & (pl.col("dev") == dev) for origin, dev in cells
+    )
+    return X.select(pl.when(is_null).then(None).otherwise(pl.lit(y)).alias(y.name))[
+        y.name
+    ]
+
+
+def fit_with_null(X, y, **params):
+    with pytest.warns(UserWarning, match="y contains null"):
+        return ChainLadder(**params).fit(X, y)
+
+
+def test_as_of_starts_from_the_latest_known_value(taylor_ashe):
+    X, y = taylor_ashe
+    # One value on the diagonal of as_of=7 is unknown, and one before it.
+    y = with_null(X, y, [(3, 5), (2, 3)])
+    cl = fit_with_null(X, y)
+    result = cl.predict_ultimate(as_of=7)
+    assert result["origin"].to_list() == list(range(1, 8))
+    assert result["latest_dev"].to_list() == [7, 6, 4, 4, 3, 2, 1]
+    assert result["latest"][2] == y.filter((X["origin"] == 3) & (X["dev"] == 4)).item()
+    product = products(cl.factors_, result["latest_dev"], end=10)
+    assert_allclose(result["ultimate"], result["latest"] * product, rtol=RTOL)
+
+    # The same as a second model with given factors on the earlier triangle.
+    old = calendar(X) <= 7
+    with pytest.warns(UserWarning, match="y contains null"):
+        fixed = with_fitted_factors(cl, X.filter(old), y.filter(old))
+    assert_frame_equal(result, fixed.predict_ultimate())
+    development = cl.predict_development(as_of=7)
+    assert_frame_equal(development, fixed.predict_development())
+    assert_frame_equal(cl.predict_cashflow(as_of=7), fixed.predict_cashflow())
+
+    # The unknown value on the diagonal is predicted, the one before is not.
+    unknown = development.filter(
+        ((pl.col("origin") == 3) & (pl.col("dev") == 5))
+        | ((pl.col("origin") == 2) & (pl.col("dev") == 3))
+    )
+    assert unknown["observed"].to_list() == [False, False]
+    f5 = cl.factors_.filter(dev=5)["f"].item()
+    assert unknown["cumulative"][0] is None
+    assert_allclose(unknown["cumulative"][1], result["latest"][2] * f5, rtol=RTOL)
+    cells = pl.DataFrame({"origin": [3, 3], "dev": [4, 5]})
+    assert_allclose(
+        cl.predict(cells, as_of=7),
+        [result["latest"][2], result["latest"][2] * f5],
+        rtol=RTOL,
+    )
+    match = "whose value is unknown.*not predicted:\n  {'origin': 2, 'dev': 3}"
+    with pytest.raises(ValueError, match=match):
+        cl.predict(pl.DataFrame({"origin": [2], "dev": [3]}), as_of=7)
+    # The cash flows start in the calendar period of the unknown value.
+    cashflow = cl.predict_cashflow(as_of=7)
+    assert cashflow["calendar"][0] == 7
+    assert_allclose(cashflow["incremental"].sum(), result["reserve"].sum(), rtol=RTOL)
+
+
+def test_as_of_needs_a_known_value_to_start_from(taylor_ashe):
+    X, y = taylor_ashe
+    cl = fit_with_null(X, with_null(X, y, [(1, 1), (4, 1)]))
+    # No value is known in the first calendar period.
+    match = "as_of=1 is before the first calendar period of the training data, 2"
+    with pytest.raises(ValueError, match=match):
+        cl.predict_ultimate(as_of=1)
+    assert cl.predict_ultimate(as_of=2)["origin"].to_list() == [1, 2]
+    # An origin period without known value up to as_of is left out, like one
+    # that begins later.
+    assert cl.predict_ultimate(as_of=4)["origin"].to_list() == [1, 2, 3]
+    assert cl.predict_development(as_of=4)["origin"].unique().to_list() == [1, 2, 3]
+    match = "origin periods that are not in the training data up to as_of=4"
+    with pytest.raises(ValueError, match=match):
+        cl.predict(pl.DataFrame({"origin": [4], "dev": [3]}), as_of=4)
+    assert cl.predict_ultimate(as_of=5)["origin"].to_list() == [1, 2, 3, 4, 5]
+
+
+def test_latest_gives_a_value_that_is_unknown_in_the_training_data(taylor_ashe):
+    X, y = taylor_ashe
+    lost = (X["origin"] == 3) & (X["dev"] == 8)
+    cl = fit_with_null(X, with_null(X, y, [(3, 8)]))
+    default = cl.predict_ultimate(return_std=True).filter(origin=3)
+    assert default["latest_dev"].item() == 7
+    # The value has been found again. The factors stay as they are.
+    given = pl.DataFrame(
+        {"origin": [3], "latest_dev": [8], "latest": [float(y.filter(lost).item())]}
+    )
+    result = cl.predict_ultimate(latest=given, return_std=True)
+    product = products(cl.factors_, [8], end=10)
+    assert_allclose(result["ultimate"], given["latest"] * product, rtol=RTOL)
+    # One lag less to project.
+    assert result["std"].item() < default["std"].item()
+
+
+def test_unknown_value_at_the_last_lag_does_not_change_the_end_of_development(
+    taylor_ashe,
+):
+    """The rows of the training data give the end, also if a value is unknown."""
+    X, y = taylor_ashe
+    cl = fit_with_null(X, with_null(X, y, [(1, 10)]))
+    # No link is left for the last lag.
+    assert cl.factors_["dev"].max() == 9
+    match = r"the values that its links need are unknown:\n  {'dev': 10}"
+    starts = (
+        {},
+        {"as_of": 8},
+        {"latest": cl.latest_.filter(pl.col("origin") >= 5)},
+    )
+    for start in starts:
+        for predict in (
+            cl.predict_ultimate,
+            cl.predict_development,
+            cl.predict_cashflow,
+        ):
+            with pytest.raises(ValueError, match=match):
+                predict(**start)
+    cell = pl.DataFrame({"origin": [3], "dev": [9]})
+    assert np.isfinite(cl.predict(cell, as_of=5)).all()
 
 
 # ----------------------------------------------------------------------------
@@ -479,7 +603,7 @@ def test_lag_before_the_first_factor(taylor_ashe):
     X, y = taylor_ashe
     cl = ChainLadder().fit(X, y)
     latest = pl.DataFrame({"origin": [10], "latest_dev": [0], "latest": [1e5]})
-    match = r"has none or it cannot be estimated:\n  {'dev': 1}"
+    match = r"has none or it cannot be estimated.*:\n  {'dev': 1}"
     with pytest.raises(ValueError, match=match):
         cl.predict_ultimate(latest=latest)
 
@@ -556,6 +680,27 @@ def test_bornhuetter_ferguson_as_of(wuthrich_merz, as_of, n_iter):
     assert_allclose(bf.predict(cells, as_of=as_of), result["ultimate"][[0, -1]])
     # The fitted attributes describe the fit.
     assert bf.prior_["developed"][0] == 1.0
+
+
+def test_bornhuetter_ferguson_as_of_with_an_unknown_value(wuthrich_merz):
+    X, y, prior = wuthrich_merz
+    # Lags, origin and calendar periods are counted from 0: diagonal 7.
+    is_null = (X["origin"] == 3) & (X["dev"] == 4)
+    y = X.select(pl.when(is_null).then(None).otherwise(pl.lit(y)).alias("claims"))[
+        "claims"
+    ]
+    with pytest.warns(UserWarning, match="y contains null"):
+        bf = BornhuetterFerguson(ChainLadder(), prior=prior).fit(X, y)
+    result = bf.predict_ultimate(as_of=7)
+    assert result["latest_dev"].to_list() == [7, 6, 5, 3, 3, 2, 1, 0]
+    z = 1 / products(bf.estimator_.factors_, result["latest_dev"], end=9)
+    level = prior["prior"].head(8).to_numpy()
+    assert_allclose(
+        result["ultimate"], result["latest"].to_numpy() + (1 - z) * level, rtol=RTOL
+    )
+    cashflow = bf.predict_cashflow(as_of=7)
+    assert cashflow["calendar"][0] == 7
+    assert_allclose(cashflow["incremental"].sum(), result["reserve"].sum(), rtol=RTOL)
 
 
 def test_cape_cod_keeps_its_loss_ratio(wuthrich_merz):

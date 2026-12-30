@@ -104,6 +104,27 @@ for $\alpha < 2$ and follows a rule instead:
   raises nor warns for the links into it. A link that cannot be used is left
   out of the estimate `f_raw`.
 
+### Values that are unknown
+
+A value of null in `y` is a cell whose value is unknown. A link needs both of
+its values, so the links into and out of such a cell are left out of
+$\hat f_j$ and $\hat\sigma_j$. The estimators stay unbiased, as with the
+weights of Mack (1999), as long as the choice of the cells does not depend on
+their values. It does if null stands for a period without claims: the link
+ratios of 1 are left out then, and the factors are too high.
+
+An origin period whose value on the latest diagonal is unknown is projected
+from its latest known value $C_{i,k}$. The recursion of the standard error
+starts there, so it includes the process and parameter error of the lags up to
+the latest diagonal. The reserve is the ultimate minus $C_{i,k}$ and includes
+the claims of these lags. `MackChainLadder` of the R package ChainLadder leaves
+out the same links for an `NA`, but takes the predicted value on the latest
+diagonal as observed in its standard errors.
+
+A cell before the latest known value of its origin period is not predicted.
+The forward projection $\hat f_j \, C_{i,j-1}$ would ignore the later values
+of the same origin period, and can contradict them.
+
 ### Process and parameter error
 
 The two terms in the bracket are the two parts of the standard error, and each

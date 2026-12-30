@@ -193,18 +193,26 @@ def project(
     return Projection(cells=cells, totals=totals)
 
 
-def last_observed_lag(latest: pl.DataFrame, keys: Keys) -> pl.DataFrame:
-    """Last observed development lag per group, the `observed_end` of `project`.
+def last_observed_lag(cells: pl.DataFrame, keys: Keys) -> pl.DataFrame:
+    """Last development lag of the training cells per group, the `observed_end`.
+
+    A cell whose value is unknown counts as well: the rows define the
+    triangle, and the development must not end earlier because the value of
+    the only cell at the last lag is unknown.
 
     Parameters
     ----------
-    latest : polars.DataFrame
-        The latest cells of all origin periods of the training data, with the
-        group columns and `latest_dev`.
+    cells : polars.DataFrame
+        The training cells, with the key columns.
     keys : Keys
         Names of the key columns.
+
+    Returns
+    -------
+    polars.DataFrame
+        One row per group with the group columns and the lag in `latest_dev`.
     """
-    return aggregate(latest, keys.groups, pl.col("latest_dev").max())
+    return aggregate(cells, keys.groups, pl.col(keys.dev).max().alias("latest_dev"))
 
 
 def share_developed(
@@ -533,9 +541,10 @@ def check_complete(
         msg = (
             f"The prediction needs {what} for every development lag from the "
             "latest observed cell to the predicted one. The end of development "
-            "is the later of the last observed lag and the last lag with a "
-            "factor. The following lag (and possibly later ones) has none or it "
-            f"cannot be estimated:{describe_rows(lags.sort(keys.lag))}\n"
+            "is the later of the last lag of the training data and the last lag "
+            "with a factor. The following lag (and possibly later ones) has "
+            "none or it cannot be estimated, e.g. because the values that its "
+            f"links need are unknown:{describe_rows(lags.sort(keys.lag))}\n"
             "Factors, 'sigma' and 'se' can be supplied with the parameter "
             "`factors`."
         )

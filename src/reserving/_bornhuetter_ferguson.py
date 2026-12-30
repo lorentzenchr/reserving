@@ -236,7 +236,9 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
             Triangle in long format, as for the wrapped estimator, with the
             exposure column if the prior names one.
         y : array-like of shape (n_rows,)
-            Cumulative claims of the cells.
+            Cumulative claims of the cells. A value that is unknown is given
+            as null. An origin period then starts from its latest known value,
+            see [`ChainLadder`][reserving.ChainLadder].
         sample_weight : array-like of shape (n_rows,) or None, default=None
             Passed on to the wrapped estimator. With the metadata routing of
             scikit-learn, request it on this estimator, i.e.
@@ -273,7 +275,7 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
                 latest,
                 estimator._pattern(),
                 keys,
-                observed_end=last_observed_lag(latest, keys),
+                observed_end=last_observed_lag(estimator.cells_, keys),
             ),
             on=keys.series,
         )

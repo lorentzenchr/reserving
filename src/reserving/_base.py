@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ from reserving._validation import (
     check_diagonals,
     check_key_columns,
     check_origin_length,
+    check_unknown,
     machine_epsilon,
     zero_rounding_errors,
 )
@@ -55,8 +57,8 @@ class Start:
         The cells that count as observed, with the key columns and `value`.
     latest : polars.DataFrame
         The cell to start from per origin period, i.e. its last one in
-        `cells`, with the group columns, the origin column, `latest_dev` and
-        `latest`, sorted.
+        `cells` with a known value, with the group columns, the origin
+        column, `latest_dev` and `latest`, sorted.
     where : str
         What `cells` are, for error messages.
     """
@@ -75,6 +77,10 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
 
     - the observed value for a training cell,
     - the projection from the latest observed cell for a later cell.
+
+    A null in `y` is a value that is unknown. The cell stays a cell of the
+    triangle, but it is not observed: the latest observed cell of an origin
+    period is its latest cell with a known value.
 
     This class implements the input validation, the storage of the training
     cells and all `predict` methods. Subclasses implement `fit` and `_project`.
@@ -101,9 +107,10 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
     Attributes that `fit` has to set, e.g. with `_store_cells`:
 
     - `cells_`: the training cells with the key columns and `value`, in
-      Float64 or, for a decimal `y`, in the dtype of `y`,
-    - `latest_`: the latest observed cell per origin period with the columns
-      `latest_dev` and `latest`.
+      Float64 or, for a decimal `y`, in the dtype of `y`. A value that is
+      unknown is null,
+    - `latest_`: the latest cell with a known value per origin period, with
+      the columns `latest_dev` and `latest`.
     """
 
     origin: str
@@ -234,12 +241,13 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         return projection
 
     def _observed_end(self) -> pl.DataFrame:
-        """Last observed lag of the training data per group.
+        """Last lag of the training cells per group.
 
         Together with the factors it gives the end of development, which is
-        the same for all cells to start from.
+        the same for all cells to start from. A cell whose value is unknown
+        counts as well, so the development does not end before it.
         """
-        return last_observed_lag(self.latest_, self._keys())
+        return last_observed_lag(self.cells_, self._keys())
 
     # ------------------------------------------------------------------
     # The cells to start from
@@ -274,7 +282,9 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             raise TypeError(msg)
         period = to_int(as_of)
         calendar = self.cells_.select(self._calendar()).to_series()
-        first, last = to_int(calendar.min()), to_int(calendar.max())
+        # A cell whose value is unknown is no cell to start from.
+        known = self.cells_["value"].is_not_null()
+        first, last = to_int(calendar.filter(known).min()), to_int(calendar.max())
         if period < first:
             msg = (
                 f"as_of={period} is before the first calendar period of the "
@@ -371,10 +381,14 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         )
 
     def _latest_cells(self, cells: pl.DataFrame) -> pl.DataFrame:
-        """The last cell of every origin period in `cells`."""
+        """The last cell with a known value of every origin period in `cells`.
+
+        An origin period without any known value has no row.
+        """
         keys = self._keys()
         return (
-            cells.sort(keys.cell)
+            cells.filter(pl.col("value").is_not_null())
+            .sort(keys.cell)
             .group_by(keys.series, maintain_order=True)
             .agg(latest_dev=pl.col(keys.dev).last(), latest=pl.col("value").last())
         )
@@ -395,7 +409,7 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         polars.DataFrame
             The key columns, `value` (y) and `weight` (sample_weight or 1),
             sorted by the key columns. Values that are a rounding error of
-            zero are set to zero.
+            zero are set to zero. A value that is unknown is null.
         """
         keys = self._keys()
         check_key_columns(X, keys)
@@ -404,7 +418,7 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             raise ValueError(msg)
         check_cells(X, keys)
         check_diagonals(X, keys, origin_length=self._origin_length())
-        value = as_float_series(y, name="y", length=X.height)
+        value = as_float_series(y, name="y", length=X.height, allow_null=True)
         if sample_weight is None:
             weight = pl.Series("weight", np.ones(X.height))
         else:
@@ -415,17 +429,58 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
                 msg = "sample_weight must not be negative."
                 raise ValueError(msg)
         cells = X.select(keys.cell).with_columns(value=value, weight=weight)
+        check_unknown(
+            cells, keys, column="value", origin_length=self._origin_length(), name="y"
+        )
         cells = zero_rounding_errors(
             cells, keys, column="value", epsilon=machine_epsilon(y)
+        ).sort(keys.cell)
+        self._warn_if_unknown(cells)
+        return cells
+
+    def _warn_if_unknown(self, cells: pl.DataFrame) -> None:
+        """Warn about cells whose value is unknown, i.e. null.
+
+        A null is often not an unknown value, but the result of a join or a
+        pivot for a period in which nothing happened. Leaving out the links of
+        such cells leaves out link ratios of 1 and biases the factors.
+        """
+        keys = self._keys()
+        unknown = cells.filter(pl.col("value").is_null()).select(keys.cell)
+        if unknown.height == 0:
+            return
+        msg = (
+            "y contains null, i.e. cells whose value is unknown: "
+            f"{unknown.height} cell(s). The links into and out of such a cell "
+            "are not used. Null means neither zero nor no change: for a period "
+            "without claims, give the cumulative value of the previous lag "
+            f"instead:{describe_rows(unknown)}"
         )
-        return cells.sort(keys.cell)
+        last_row = cells.group_by(keys.series).agg(_last=pl.col(keys.dev).max())
+        earlier = (
+            self._latest_cells(cells)
+            .join(last_row, on=keys.series)
+            .filter(pl.col("latest_dev") < pl.col("_last"))
+            .select(*keys.series, "latest_dev")
+            .sort(keys.series)
+        )
+        if earlier.height > 0:
+            msg += (
+                "\nThe latest value of the following origin periods is unknown. "
+                "They are projected from their latest known value at "
+                "'latest_dev', so their reserve includes the claims of the "
+                f"periods since then:{describe_rows(earlier)}"
+            )
+        # Called by _check_input, which fit or _fit_pattern call.
+        warnings.warn(msg, UserWarning, stacklevel=4)
 
     def _store_cells(self, cells: pl.DataFrame, X: pl.DataFrame, y: ArrayLike) -> None:
         """Store the training cells and the latest cell of every origin period.
 
         The values are stored as the estimation uses them, in Float64. A
         decimal `y` is stored as it is given instead: it is exact, and so are
-        the sums of its latest values.
+        the sums of its latest values. The latest cell of an origin period is
+        its latest cell with a known value.
         """
         keys = self._keys()
         self.cells_ = cells.select(*keys.cell, "value")
@@ -492,6 +547,11 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         With `as_of` or `latest`, the cells to start from take the place of
         the training data.
 
+        The latest observed cell of an origin period is its latest cell with
+        a known value. A cell of the training data whose value is unknown,
+        i.e. null in `y`, is predicted if it lies after that cell, and cannot
+        be predicted if it lies before.
+
         Parameters
         ----------
         X : polars.DataFrame
@@ -529,8 +589,10 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             If a cell cannot be predicted: its origin period is not in the
             training data, or it lies before the first observed lag of its
             origin period, or beyond the end of development, or a development
-            factor that it needs is missing. Cells that are not asked for do not
-            matter. Also if `return_std` is True together with `as_of`.
+            factor that it needs is missing, or its value is unknown and it
+            lies before the latest observed cell of its origin period. Cells
+            that are not asked for do not matter. Also if `return_std` is
+            True together with `as_of`.
         NotImplementedError
             If `return_std` is True and the estimator has no standard errors.
         """
@@ -568,6 +630,15 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         missing = result.filter(pl.col("cumulative").is_null())
         if missing.height > 0:
             missing = missing.select(keys.cell).unique().sort(keys.cell)
+            unknown = missing.join(start.cells, on=keys.cell, how="semi")
+            if unknown.height > 0:
+                msg = (
+                    "X contains cells of the training data whose value is "
+                    "unknown, i.e. null in y, and that lie before the latest "
+                    "known value of their origin period. They are not "
+                    f"predicted:{describe_rows(unknown)}"
+                )
+                raise ValueError(msg)
             msg = (
                 f"X contains cells that are neither in {start.where} nor "
                 "between the latest observed cell and the end of development of "
@@ -579,6 +650,41 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         if not return_std:
             return y_pred
         return y_pred, result["std"].fill_null(0.0).to_numpy(writable=True)
+
+    def score(
+        self, X: pl.DataFrame, y: ArrayLike, sample_weight: ArrayLike | None = None
+    ) -> float:
+        """Coefficient of determination $R^2$ of the predicted cumulative claims.
+
+        This is the default score of a regressor of scikit-learn. Cells whose
+        value in `y` is unknown, i.e. null, are left out. For other notions of
+        prediction error, see [`make_scorer`][reserving.make_scorer].
+
+        Parameters
+        ----------
+        X : polars.DataFrame
+            Cells to predict, with the same key columns as in `fit`.
+        y : array-like of shape (n_rows,)
+            Actual cumulative claims of the cells.
+        sample_weight : array-like of shape (n_rows,) or None, default=None
+            Weights of the cells.
+
+        Returns
+        -------
+        float
+            $R^2$ of `predict(X)` with respect to `y`.
+        """
+        check_key_columns(X, self._keys())
+        actual = as_float_series(y, name="y", length=X.height, allow_null=True)
+        known = actual.is_not_null()
+        if sample_weight is not None:
+            weight = as_float_series(
+                sample_weight, name="sample_weight", length=X.height
+            )
+            sample_weight = weight.filter(known).to_numpy()
+        return super().score(
+            X.filter(known), actual.filter(known).to_numpy(), sample_weight
+        )
 
     def predict_development(
         self,
@@ -623,15 +729,21 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             - `calendar`: calendar position of the cell in development periods.
               All cells of one diagonal have the same position, and the first
               development lag of origin period 0 has position 0.
-            - `observed`: whether the cell is in the training data. With
-              `as_of`, whether it is a training cell up to `as_of`, and with
-              `latest`, whether it is one of the given cells.
-            - `cumulative`: cumulative claims, observed or predicted,
-            - `incremental`: change of `cumulative` since the previous lag. For
-              the first lag of an origin period, it equals `cumulative`.
-            - `std`: standard error of `cumulative`, zero for observed cells
-              and NaN for an origin period whose latest observed value is not
-              positive. Only if `return_std` is True.
+            - `observed`: whether the cell is in the training data with a
+              known value. With `as_of`, whether it is such a cell up to
+              `as_of`, and with `latest`, whether it is one of the given
+              cells.
+            - `cumulative`: cumulative claims, observed or predicted. It is
+              null for a cell whose value is unknown and that lies before the
+              latest observed cell of its origin period: such a cell is not
+              predicted.
+            - `incremental`: change of `cumulative` since the previous lag,
+              null if one of the two is null. For the first lag of an origin
+              period, it equals `cumulative`.
+            - `std`: standard error of `cumulative`, zero for observed cells,
+              null where `cumulative` is null, and NaN for an origin period
+              whose latest observed value is not positive. Only if
+              `return_std` is True.
             - `std_process`, `std_parameter`: the two parts of `std`, see
               `predict_ultimate`. Only if `return_std` is True.
 
@@ -648,15 +760,22 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         keys = self._keys()
         start = self._start(as_of, latest, return_std=return_std)
         projection = self._projection(start, return_std=return_std).cells
+        # The cells up to the one to start from. A later cell of the training
+        # data has an unknown value and is projected.
+        starts = self._predicted(start).select(*keys.series, "latest_dev")
         observed = (
-            start.cells.join(self._predicted(start), on=keys.series, how="semi")
+            start.cells.join(starts, on=keys.series)
+            .filter(pl.col(keys.dev) <= pl.col("latest_dev"))
             .select(*keys.cell, cumulative=pl.col("value").cast(pl.Float64))
-            .with_columns(observed=pl.lit(value=True))
+            .with_columns(observed=pl.col("cumulative").is_not_null())
         )
         if return_std:
-            observed = observed.with_columns(pl.lit(0.0).alias(c) for c in STD_COLUMNS)
+            observed = observed.with_columns(
+                pl.when("observed").then(0.0).alias(c) for c in STD_COLUMNS
+            )
         future = projection.with_columns(observed=pl.lit(value=False))
         previous = pl.col("cumulative").shift(1).over(keys.series)
+        is_first = pl.col(keys.dev).shift(1).over(keys.series).is_null()
         columns = [*keys.cell, "calendar", "observed", "cumulative", "incremental"]
         if return_std:
             columns.extend(STD_COLUMNS)
@@ -665,7 +784,9 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             .sort(keys.cell)
             .with_columns(
                 calendar=self._calendar(),
-                incremental=pl.col("cumulative") - previous.fill_null(0.0),
+                incremental=pl.when(is_first)
+                .then("cumulative")
+                .otherwise(pl.col("cumulative") - previous),
             )
             .select(columns)
         )
@@ -719,7 +840,10 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             - `latest`: latest observed cumulative claims, as in `latest_`.
               With `as_of` or `latest`, these two are the cell to start from.
             - `ultimate`: predicted ultimate claims,
-            - `reserve`: `ultimate` minus `latest`,
+            - `reserve`: `ultimate` minus `latest`. If the value on the latest
+              diagonal is unknown, i.e. null in `y`, `latest` is the latest
+              known value, and the reserve includes the claims of the periods
+              since then.
             - `std`: standard error of prediction, only if `return_std` is True.
               It is NaN where the latest observed value of an origin period
               with future cells is not positive: the variance of the model
@@ -763,7 +887,10 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
           factors already contain the cells that are predicted, so the
           deviations are too small. For that, fit on the earlier triangle,
           see [`DiagonalSplit`][reserving.DiagonalSplit]. For the same
-          reason, standard errors are not available with `as_of`.
+          reason, standard errors are not available with `as_of`. A cell
+          whose value is unknown, i.e. null in `y`, is no cell to start
+          from: an origin period starts from its latest known value at or
+          before `as_of`, and is left out if it has none.
         - `latest` starts from given cells, e.g. from a later diagonal than
           the one the factors were estimated on, or from other values. An
           origin period need not be in the training data, but its group has
@@ -816,7 +943,8 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         """Predict the future claims payments per calendar period.
 
         The cash flow of a calendar period is the sum of the predicted
-        increments of all cells on that diagonal.
+        increments of all cells on that diagonal. The cash flows add up to
+        the reserve.
 
         Parameters
         ----------
@@ -839,8 +967,8 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         Returns
         -------
         polars.DataFrame
-            One row per group and future calendar period, sorted, with the
-            columns
+            One row per group and calendar period with predicted cells,
+            sorted, with the columns
 
             - the group columns,
             - `calendar`: calendar position in development periods, as in
@@ -860,11 +988,19 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         A tail factor is one development step. Its increment is therefore
         assigned to the calendar period after the last development lag,
         although in reality it is spread over a longer time.
+
+        An origin period whose value on the latest diagonal is unknown, i.e.
+        null in `y`, is projected from its latest known value. Its increments
+        up to the latest diagonal are predicted as well. They belong to
+        calendar periods of the past, where the result shows them.
         """
         check_is_fitted(self)
         keys = self._keys()
         self._check_predicted(self._start(as_of, latest))
         development = self.predict_development(as_of=as_of, latest=latest)
-        future = development.filter(~pl.col("observed"))
+        # An unknown value before the latest observed cell is not predicted.
+        future = development.filter(
+            ~pl.col("observed") & pl.col("cumulative").is_not_null()
+        )
         by = [*keys.groups, "calendar"]
         return future.group_by(by).agg(pl.col("incremental").sum()).sort(by)

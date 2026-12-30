@@ -57,6 +57,10 @@ print(comparison.filter(pl.col("origin") >= 7))
 With origin years and development quarters, `origin_length=4`, the calendar
 period counts quarters. The fourth quarter of 2021 is `2021 * 4 + 3`.
 
+A [value that is unknown](triangles.md#values-that-are-unknown), i.e. null in
+`y`, is no cell to start from. An origin period starts from its latest known
+value at or before `as_of`, and is left out if it has none.
+
 ## Start from given cells
 
 `latest` takes a frame in the format of the attribute `latest_`: one row per

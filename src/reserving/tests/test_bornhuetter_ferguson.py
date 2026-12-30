@@ -905,12 +905,9 @@ def test_backtest_needs_a_prior_for_the_tested_origin_periods(taylor_ashe):
     with pytest.warns(UserWarning, match="Scoring failed"):
         scores = cross_val_score(bf, X, y, cv=cv, scoring=scorer)
     assert np.isnan(scores).all()
-    for scale, match in (
-        ("incremental", "X contains cells that the estimator cannot predict"),
-        ("cumulative", "X contains cells of origin periods without a prior"),
-    ):
+    for scale in ("incremental", "cumulative"):
         scorer = make_scorer(mean_squared_error, scale=scale)
-        with pytest.raises(ValueError, match=match):
+        with pytest.raises(ValueError, match="cells of origin periods without a prior"):
             cross_val_score(bf, X, y, cv=cv, scoring=scorer, error_score="raise")
 
 
@@ -1150,3 +1147,48 @@ def test_clone_refit_and_pickle(two_lobs, wuthrich_merz):
     assert bf.prior_.columns[0] == "origin"
     assert bf.predict_ultimate().height == 10
     assert bf.score(X, y) == 1.0
+
+
+def test_values_that_are_unknown(taylor_ashe):
+    """The pattern leaves out their links, an origin period starts at its latest known value."""
+    X, y = taylor_ashe
+    is_cell = lambda origin, dev: (pl.col("origin") == origin) & (pl.col("dev") == dev)
+    # A value within the triangle and one on the latest diagonal.
+    unknown = is_cell(3, 4) | is_cell(6, 5)
+    y_null = X.select(y=pl.when(unknown).then(None).otherwise(y))["y"]
+    prior = pl.DataFrame({"origin": range(1, 11), "prior": [5e6] * 10})
+    bf = BornhuetterFerguson(ChainLadder(), prior=prior)
+    with pytest.warns(UserWarning, match="y contains null") as record:
+        bf.fit(X, y_null)
+    assert len(record) == 1
+    assert "{'origin': 6, 'latest_dev': 4}" in str(record[0].message)
+
+    with pytest.warns(UserWarning, match="y contains null"):
+        chain_ladder = ChainLadder().fit(X, y_null)
+    assert_frame_equal(bf.estimator_.factors_, chain_ladder.factors_)
+    assert_frame_equal(bf.latest_, chain_ladder.latest_)
+    assert bf.latest_.filter(origin=6).row(0) == (
+        6,
+        4,
+        y.filter(X.select(is_cell(6, 4)).to_series()).item(),
+    )
+    developed = shares(bf.estimator_.factors_, bf.latest_["latest_dev"])
+    assert_allclose(bf.prior_["developed"], developed, rtol=RTOL)
+    result = bf.predict_ultimate()
+    assert_allclose(
+        result["ultimate"], result["latest"] + (1 - developed) * 5e6, rtol=RTOL
+    )
+    # The cell on the latest diagonal is predicted, the other one is not.
+    development = bf.predict_development()
+    cell = development.filter(origin=6, dev=5).row(0, named=True)
+    assert cell["observed"] is False
+    assert cell["cumulative"] > result.filter(origin=6)["latest"].item()
+    assert development.filter(origin=3, dev=4)["cumulative"].to_list() == [None]
+    cashflow = bf.predict_cashflow()
+    assert (
+        cashflow["calendar"].min()
+        == development.filter(origin=6, dev=5)["calendar"].item()
+    )
+    assert_allclose(cashflow["incremental"].sum(), result["reserve"].sum(), rtol=RTOL)
+    with pytest.raises(ValueError, match="whose value is unknown"):
+        bf.predict(pl.DataFrame({"origin": [3], "dev": [4]}))

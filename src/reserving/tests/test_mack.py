@@ -936,6 +936,109 @@ def test_r_raa_link_from_zero_alpha_2(raa):
     assert_allclose(total["std"], 19749.95653335288, rtol=RTOL)
 
 
+def test_r_raa_unknown_value(raa):
+    """A value that is unknown leaves out both links of its cell, as NA in R.
+
+    This holds for a cell before the latest diagonal. For an NA on the latest
+    diagonal, R fills in the cell and takes it as observed in its standard
+    errors, so it is no reference there.
+    """
+    # library(ChainLadder)
+    # options(digits = 16)
+    # tri <- RAA
+    # tri["1984", "3"] <- NA
+    # m <- MackChainLadder(tri, est.sigma = "Mack")
+    # m$f[1:9]; m$sigma; m$f.se
+    # summary(m)$ByOrigin[, c("Ultimate", "Mack.S.E")]; summary(m)$Totals
+    X, y = raa
+    is_cell = (pl.col("origin") == 1984) & (pl.col("dev") == 3)
+    claims = X.select(y=pl.when(is_cell).then(None).otherwise(y))["y"]
+    with pytest.warns(UserWarning, match="y contains null"):
+        cl = ChainLadder().fit(X, claims)
+    assert_allclose(
+        cl.factors_["f"],
+        [
+            2.999358651335380,
+            1.685221441378315,
+            1.252985726769590,
+            1.171674633088375,
+            1.113384886206463,
+            1.041934637911011,
+            1.033263553789384,
+            1.016936481007563,
+            1.009216589861751,
+        ],
+        rtol=RTOL,
+    )
+    assert_allclose(
+        cl.factors_["sigma"],
+        [
+            166.983470421606768,
+            33.663283133250118,
+            28.393027470894097,
+            7.824959769253864,
+            10.928817593449642,
+            6.389042391868170,
+            1.159062321717220,
+            2.807704349568894,
+            1.159062321717220,
+        ],
+        rtol=RTOL,
+    )
+    assert_allclose(
+        cl.factors_["se"],
+        [
+            1.130203277365307901,
+            0.152820863012565533,
+            0.108357706226793638,
+            0.025389927356676143,
+            0.035376679187117198,
+            0.022577813043635164,
+            0.004881917942111372,
+            0.015055851311969291,
+            0.008484528164682230,
+        ],
+        rtol=RTOL,
+    )
+    result = cl.predict_ultimate(return_std=True)
+    assert_allclose(
+        result["ultimate"],
+        [
+            18834.00000000000,
+            16857.95391705069,
+            24083.37092381492,
+            28703.14216342091,
+            28926.73634342223,
+            19501.10318399639,
+            17749.30259029520,
+            23680.84572267756,
+            16420.13385059968,
+            18832.71230483367,
+        ],
+        rtol=RTOL,
+    )
+    assert_allclose(
+        result["std"],
+        [
+            0.0000000000000,
+            206.2200594011143,
+            623.3766726319687,
+            747.1752250814955,
+            1469.4571495894361,
+            2001.8569309318559,
+            2209.2420936420785,
+            5743.2188649544023,
+            6623.3625512949939,
+            25186.3973526767768,
+        ],
+        rtol=RTOL,
+        atol=1e-6,
+    )
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert_allclose(total["reserve"], 5.260230100011124e04, rtol=RTOL)
+    assert_allclose(total["std"], 2.774648627956945e04, rtol=RTOL)
+
+
 # ----------------------------------------------------------------------------
 # The recursion of Mack (1999) equals the closed formulas of Mack (1993)
 # ----------------------------------------------------------------------------

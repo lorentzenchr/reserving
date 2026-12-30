@@ -35,6 +35,8 @@ print(df.head(3))
   latest cells are on one diagonal. Cumulative claims need a row for every lag
   up to that date, also for a period without any change: repeat the previous
   value. Only origin periods at the last development lag may end earlier.
+- A value may be null, if it is unknown. Its row stays, see
+  [below](#values-that-are-unknown). NaN and infinite values are refused.
 
 !!! warning "Use Decimal or Float64 for claims, not Float32"
 
@@ -97,10 +99,59 @@ except ValueError as error:
 
     A query that sums claims transactions returns no row for a period without
     transactions. Fill these rows before fitting. Otherwise an origin period
-    would look younger than it is, which is why this is an error.
+    would look younger than it is, which is why this is an error. Fill them
+    with the cumulative value of the previous lag, not with null: nothing
+    happened in such a period, and that is known.
 
 `rs.triangle_summary` describes a triangle in one row instead of raising, see
 [Fit many triangles at once](groups.md).
+
+## Values that are unknown
+
+A cumulative value that is not available is given as null: a valuation that
+was lost in a migration, or a value that is known to be wrong. The row stays,
+because the cell belongs to the triangle. The example removes the value of
+origin period 3 at lag 4, and the latest value of origin period 5:
+
+```python exec="1" source="above" result="text" session="triangles"
+import warnings
+
+is_unknown = ((pl.col("origin") == 3) & (pl.col("dev") == 4)) | (
+    (pl.col("origin") == 5) & (pl.col("dev") == 6)
+)
+holes = df.with_columns(claims=pl.when(is_unknown).then(None).otherwise("claims"))
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    cl = rs.ChainLadder().fit(holes.select("origin", "dev"), holes["claims"])
+print(caught[0].message)
+```
+
+```python exec="1" source="above" result="text" session="triangles"
+print(cl.predict_ultimate().filter(pl.col("origin").is_in([3, 5])))
+```
+
+- **The links into and out of the cell are not used.** No link ratio can be
+  computed without both of its values. This is more than a weight of zero on
+  the cell, which only leaves out the link into it and still uses its value,
+  see [Exclude single link ratios](factors.md#exclude-single-link-ratios).
+- **Such a cell is not predicted** if a later value of its origin period is
+  known. `predict_development` shows null for it and for the two increments
+  next to it.
+- **An unknown latest value is projected from the latest known one.** For
+  origin period 5, `latest_dev` is 5. Its standard error covers one lag more,
+  and its reserve includes the claims of the period between the two lags.
+  `predict_cashflow` shows them in that calendar period, which is in the past.
+- **`fit` warns**, because null is often not an unknown value. A join or a
+  pivot returns null for a period without claims, where the cumulative value
+  is that of the previous lag. Leaving out such links leaves out link ratios
+  of 1, and the factors are too high. The same holds for any choice of cells
+  that depends on their values, as for weights of zero.
+- **A triangle ends at its latest diagonal with a known value.** A null after
+  it is an error, as for the future cells of a wide triangle that was
+  unpivoted: drop these rows. An origin period needs at least one known value.
+- **Only a polars Series has null.** NaN is the result of an invalid
+  computation and is refused. `y.fill_nan(None)` turns it into null.
+- **`rs.triangle_summary`** counts the unknown values in `n_null`.
 
 ## Convert between long and wide, cumulative and incremental
 
@@ -121,6 +172,13 @@ link ratios of a triangle.
 incremental = rs.to_incremental(df, value="claims")
 print(rs.to_cumulative(incremental, value="claims").equals(df))
 ```
+
+With [values that are unknown](#values-that-are-unknown), `rs.to_long` keeps a
+null between two values of an origin period and drops those before the first
+and after the last one. `rs.to_incremental` returns null for the two increments
+next to an unknown cumulative value. `rs.to_cumulative` refuses a null: one
+unknown increment leaves all later cumulative values unknown, so a null there
+mostly stands for a period without claims, i.e. for zero.
 
 ## Origin periods that are longer than the development periods
 

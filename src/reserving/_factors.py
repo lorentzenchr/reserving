@@ -60,14 +60,17 @@ def restrict_to_last_diagonals(
 def build_links(cells: pl.DataFrame, keys: Keys) -> pl.DataFrame:
     """Turn cells into links by adding the previous value of the same origin.
 
-    `cells` must be a valid triangle, see `check_cells`. The first cell of every
-    origin period has no previous value and is dropped. The weight of a cell is
+    `cells` must be a valid triangle, see `check_cells`. The weight of a cell is
     the weight of the link that leads to it.
+
+    A link needs both of its values. The first cell of every origin period has
+    no previous value and is dropped, and so are the links into and out of a
+    cell whose value is unknown, i.e. null.
     """
     return (
         cells.sort(keys.cell)
         .with_columns(previous=pl.col("value").shift(1).over(keys.series))
-        .filter(pl.col("previous").is_not_null())
+        .filter(pl.col("previous").is_not_null() & pl.col("value").is_not_null())
     )
 
 

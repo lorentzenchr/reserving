@@ -171,7 +171,7 @@ def test_groups_are_independent(a, b):
 # Triangles of any valid shape
 # ----------------------------------------------------------------------------
 @st.composite
-def ragged_triangles(draw, zeros=False):
+def ragged_triangles(draw, zeros=False, unknown=False):
     """Several triangles of different shape, with weights, in one frame.
 
     Every triangle is valid: its origin periods end on the latest diagonal or
@@ -185,6 +185,10 @@ def ragged_triangles(draw, zeros=False):
     - weights are 0 (excluded), 1 or any positive number,
     - with `zeros`, some origin periods start with cells of zero. Their latest
       value is positive.
+    - with `unknown`, some values are null, at any place that leaves every
+      origin period with a known value that is not one of its zeros, so that
+      its latest known value is positive. The youngest one has a single cell,
+      so the latest diagonal has a known value as well.
 
     Returns a frame with the columns lob, origin, dev, claims and weight.
     """
@@ -194,6 +198,7 @@ def ragged_triangles(draw, zeros=False):
     weight = st.sampled_from([*[1.0] * 12, 0.0, 0.0, 0.25, 3.0])
     late_start = st.sampled_from([*[False] * 9, True])
     starts_with_zeros = st.sampled_from([False, False, zeros])
+    is_unknown = st.sampled_from([*[False] * 4, True])
     rows = []
     for lob in range(draw(st.integers(min_value=1, max_value=2))):
         n_lags = draw(st.integers(min_value=2, max_value=6))
@@ -210,17 +215,19 @@ def ragged_triangles(draw, zeros=False):
             if draw(starts_with_zeros):
                 n_zeros = draw(st.integers(min_value=0, max_value=n_cells - start - 1))
             value = draw(st.floats(min_value=1.0, max_value=1e4))
+            known = None
+            if unknown:
+                known = draw(
+                    st.integers(min_value=start + n_zeros, max_value=n_cells - 1)
+                )
             for j in range(start, n_cells):
                 if j > start + n_zeros:
                     value *= draw(ratio)
+                cell = 0.0 if j < start + n_zeros else value
+                if unknown and j != known and draw(is_unknown):
+                    cell = None
                 rows.append(
-                    (
-                        f"lob {lob}",
-                        first_origin + i,
-                        first_dev + j,
-                        0.0 if j < start + n_zeros else value,
-                        draw(weight),
-                    )
+                    (f"lob {lob}", first_origin + i, first_dev + j, cell, draw(weight))
                 )
     schema = {
         "lob": pl.String,
@@ -252,6 +259,23 @@ def test_any_triangle_with_zeros_against_the_reference(df, alpha):
         _check_against_the_reference(df, alpha)
 
 
+@settings(max_examples=300, deadline=None)
+@given(
+    df=ragged_triangles(zeros=True, unknown=True),
+    alpha=st.sampled_from([1, 1.5, 2]),
+)
+def test_any_triangle_with_unknown_values_against_the_reference(df, alpha):
+    """The same with values that are unknown, i.e. null, also at the latest lag.
+
+    The reference leaves out the links of such a cell and develops an origin
+    period from its latest known value.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "[0-9]+ link.s. start from a value of zero")
+        warnings.filterwarnings("ignore", "y contains null")
+        _check_against_the_reference(df, alpha)
+
+
 def _check_against_the_reference(df, alpha):
     X, y, weight = df.select("lob", "origin", "dev"), df["claims"], df["weight"]
     expected = {
@@ -259,6 +283,8 @@ def _check_against_the_reference(df, alpha):
         for key, group in df.group_by("lob")
     }
     summary = triangle_summary(df, group_by="lob", value="claims", weight="weight")
+    n_null = df.group_by("lob").agg(pl.col("claims").null_count()).sort("lob")
+    assert summary["n_null"].to_list() == n_null["claims"].to_list()
     cl = ChainLadder(group_by="lob", alpha=alpha)
     without_factor = sorted(k for k, ref in expected.items() if not ref["factors"])
     assert summary.filter(n_factors=0)["lob"].to_list() == without_factor
@@ -358,7 +384,7 @@ def _check_against_the_reference(df, alpha):
 # ----------------------------------------------------------------------------
 @settings(max_examples=200, deadline=None)
 @given(
-    df=ragged_triangles(zeros=True),
+    df=ragged_triangles(zeros=True, unknown=True),
     n_iter=st.sampled_from([1, 2, 3]),
     tail=st.sampled_from([None, 1.1]),
     every=st.sampled_from([1, 1, 2, 3]),
@@ -386,6 +412,7 @@ def test_bornhuetter_ferguson_against_plain_loops(df, n_iter, tail, every):
     )
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", "[0-9]+ link.s. start from a value of zero")
+        warnings.filterwarnings("ignore", "y contains null")
         bf.fit(X, y, sample_weight=weight)
 
     with_factor = bf.estimator_.factors_.filter(pl.col("f").is_not_null())

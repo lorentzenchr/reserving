@@ -1,5 +1,6 @@
 import datetime
 import re
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -131,15 +132,65 @@ def test_value_column(df):
             group_by="lob",
             value="paid",
         )
-    for bad in (None, float("nan"), float("inf")):
+    for bad in (float("nan"), float("inf")):
         invalid = df.with_columns(
             pl.when(pl.col("paid") == 3)
             .then(pl.lit(bad, dtype=pl.Float64))
             .otherwise("paid")
             .alias("paid")
         )
-        with pytest.raises(ValueError, match="must not contain null, NaN or infinite"):
+        with pytest.raises(ValueError, match="paid must not contain NaN or infinite"):
             validate_triangle(invalid, group_by="lob", value="paid")
+
+
+def test_value_that_is_unknown():
+    """A null is a cell of the triangle whose value is unknown."""
+    ta = load_taylor_ashe()
+
+    def with_null(*cells):
+        is_cell = pl.any_horizontal(
+            (pl.col("origin") == origin) & (pl.col("dev") == dev)
+            for origin, dev in cells
+        )
+        return ta.with_columns(claims=pl.when(is_cell).then(None).otherwise("claims"))
+
+    # Anywhere up to the latest diagonal, also on it.
+    assert validate_triangle(with_null((3, 4), (5, 6), (1, 10)), value="claims") is None
+    assert validate_triangle(with_null((2, 1), (2, 2)), value="claims") is None
+    # Not on a latest diagonal that is unknown altogether: it is no diagonal
+    # of the triangle then.
+    diagonal = [(1 + i, 10 - i) for i in range(10)]
+    with pytest.raises(ValueError, match="after the latest diagonal with a known") as e:
+        validate_triangle(with_null(*diagonal), value="claims")
+    assert str(e.value).startswith("claims is null, i.e. unknown, for cells after")
+    assert "{'origin': 1, 'dev': 10}" in str(e.value)
+    # Every origin period needs a known value.
+    with pytest.raises(ValueError, match="for all cells of the following origin") as e:
+        validate_triangle(with_null((10, 1)), value="claims")
+    assert str(e.value).endswith("drop their rows:\n  {'origin': 10}")
+    # The latest diagonal with a known value is that of the group.
+    both = stack(a=with_null((5, 6)), b=with_null(*diagonal))
+    with pytest.raises(ValueError, match="after the latest diagonal with a known") as e:
+        validate_triangle(both, group_by="lob", value="claims")
+    assert "'lob': 'b'" in str(e.value)
+    assert "'lob': 'a'" not in str(e.value)
+    # With origin_length, a diagonal has several cells of an origin period.
+    quarterly = pl.DataFrame(
+        {
+            "origin": [1, 1, 1, 1, 1, 1, 2, 2],
+            "dev": [1, 2, 3, 4, 5, 6, 1, 2],
+            "claims": [1.0, 2.0, 3.0, 4.0, 5.0, None, 1.0, 2.0],
+        }
+    )
+    assert validate_triangle(quarterly, origin_length=4, value="claims") is None
+    later = quarterly.with_columns(
+        claims=pl.when(pl.col("dev") == 2, origin=2).then(None).otherwise("claims")
+    )
+    with pytest.raises(ValueError, match="after the latest diagonal with a known") as e:
+        validate_triangle(later, origin_length=4, value="claims")
+    assert str(e.value).endswith(
+        "unpivoted:\n  {'origin': 1, 'dev': 6}\n  {'origin': 2, 'dev': 2}"
+    )
 
 
 def test_make_keys():
@@ -341,6 +392,18 @@ def _triangles_with_problems() -> pl.DataFrame:
         ),
         "triangle of zeros": ta.with_columns(claims=pl.lit(0.0)),
         "no link into the last lag": ta,
+        "unknown value": ta.with_columns(
+            claims=pl.when(is_cell(3, 4)).then(None).otherwise("claims")
+        ),
+        "unknown latest value": ta.with_columns(
+            claims=pl.when(is_cell(5, 6)).then(None).otherwise("claims")
+        ),
+        "unknown value at the last lag": ta.with_columns(
+            claims=pl.when(is_cell(1, 10)).then(None).otherwise("claims")
+        ),
+        "unknown youngest origin period": ta.with_columns(
+            claims=pl.when(is_cell(10, 1)).then(None).otherwise("claims")
+        ),
     }
     variants["excluded link from zero"] = variants["previous value of zero"]
     df = stack(**variants)
@@ -358,11 +421,12 @@ def test_triangle_summary():
     assert summary.columns == [
         *["lob", "n_origins", "n_cells", "first_dev", "last_dev"],
         *["n_duplicates", "n_gaps", "n_short_origins"],
-        *["n_links", "n_factors", "n_missing_factors", "n_negative", "n_from_zero"],
+        *["n_links", "n_factors", "n_missing_factors"],
+        *["n_null", "n_negative", "n_from_zero"],
     ]
     rows = {row["lob"]: row for row in summary.iter_rows(named=True)}
     counts = ["n_duplicates", "n_gaps", "n_short_origins"]
-    counts += ["n_missing_factors", "n_negative", "n_from_zero"]
+    counts += ["n_missing_factors", "n_null", "n_negative", "n_from_zero"]
     fine = rows["fine"]
     assert fine == {
         "lob": "fine",
@@ -410,6 +474,16 @@ def test_triangle_summary():
             "n_factors": 8,
             "n_missing_factors": 1,
         },
+        # The links into and out of the cell do not count.
+        "unknown value": {"n_null": 1, "n_links": 43},
+        "unknown latest value": {"n_null": 1, "n_links": 44},
+        "unknown value at the last lag": {
+            "n_null": 1,
+            "n_links": 44,
+            "n_factors": 8,
+            "n_missing_factors": 1,
+        },
+        "unknown youngest origin period": {"n_null": 1},
     }
     for lob, difference in expected.items():
         assert rows[lob] == {**fine, "lob": lob, **difference}
@@ -420,7 +494,7 @@ def test_triangle_summary():
     assert plain.row(0, named=True) == {
         key: value
         for key, value in fine.items()
-        if key not in ("lob", "n_negative", "n_from_zero")
+        if key not in ("lob", "n_null", "n_negative", "n_from_zero")
     }
     # A dtype without rounding errors has no rounding error of zero.
     cents = df.with_columns((pl.col("claims") * 1e11).round().cast(pl.Int64))
@@ -447,18 +521,36 @@ def test_triangle_summary_agrees_with_the_estimator():
         X, y = group.select("lob", "origin", "dev"), group["claims"]
         return ChainLadder(group_by="lob").fit(X, y, sample_weight=group["w"])
 
+    def fit_and_check_warnings(group: pl.DataFrame, **expected: int) -> ChainLadder:
+        """Fit, and check that `fit` warns about exactly the counts given."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cl = fit(group)
+        messages = [str(w.message) for w in caught]
+        starts = {
+            "n_from_zero": f"{expected['n_from_zero']} link(s) start from a value of",
+            "n_null": f"y contains null, i.e. cells whose value is unknown: "
+            f"{expected['n_null']} cell(s)",
+        }
+        assert sorted(messages) == sorted(
+            next(m for m in messages if m.startswith(start))
+            for name, start in starts.items()
+            if expected[name]
+        )
+        return cl
+
     for row in summary.iter_rows(named=True):
         group = df.filter(lob=row["lob"])
         invalid = row["n_duplicates"] + row["n_gaps"] + row["n_short_origins"]
+        # The count of nulls does not tell where they are.
+        invalid += row["lob"] == "unknown youngest origin period"
         if invalid or row["n_factors"] == 0 or row["n_negative"]:
             with pytest.raises(ValueError):
                 fit(group)
             continue
-        if row["n_from_zero"]:
-            with pytest.warns(UserWarning, match="start from a value of zero"):
-                cl = fit(group)
-        else:
-            cl = fit(group)
+        cl = fit_and_check_warnings(
+            group, n_from_zero=row["n_from_zero"], n_null=row["n_null"]
+        )
         if row["n_missing_factors"]:
             with pytest.raises(ValueError, match="needs a development factor"):
                 cl.predict_ultimate()
@@ -467,7 +559,11 @@ def test_triangle_summary_agrees_with_the_estimator():
 
     # Leave out the groups that `fit` would refuse.
     counts = ["n_duplicates", "n_gaps", "n_short_origins", "n_negative"]
-    good = summary.filter((pl.sum_horizontal(counts) == 0) & (pl.col("n_factors") > 0))
+    good = summary.filter(
+        (pl.sum_horizontal(counts) == 0)
+        & (pl.col("n_factors") > 0)
+        & (pl.col("lob") != "unknown youngest origin period")
+    )
     assert good["lob"].to_list() == [
         "excluded link from zero",
         "fine",
@@ -476,10 +572,38 @@ def test_triangle_summary_agrees_with_the_estimator():
         "origin period of zeros",
         "previous value of zero",
         "rounding error of zero",
+        "unknown latest value",
+        "unknown value",
+        "unknown value at the last lag",
     ]
-    with pytest.warns(UserWarning, match="11 link.s. start from a value of zero"):
-        cl = fit(df.join(good, on="lob", how="semi"))
-    assert cl.factors_["lob"].n_unique() == 7
+    cl = fit_and_check_warnings(
+        df.join(good, on="lob", how="semi"), n_from_zero=11, n_null=3
+    )
+    assert cl.factors_["lob"].n_unique() == 10
+
+
+def test_triangle_summary_starts_at_the_latest_known_value():
+    """The lags that a projection needs follow the latest known value."""
+    df = pl.DataFrame(
+        {
+            "origin": [1, 1, 1, 2, 2],
+            "dev": [1, 2, 3, 1, 2],
+            "claims": [None, 5.0, 6.0, 3.0, None],
+        }
+    )
+    # No link leads into lag 2, which origin period 2 needs from its lag 1.
+    row = triangle_summary(df, value="claims").row(0, named=True)
+    assert row["n_null"] == 2
+    assert row["n_links"] == row["n_factors"] == 1
+    assert row["n_missing_factors"] == 1
+    with pytest.warns(UserWarning, match="'origin': 2, 'latest_dev': 1"):
+        cl = ChainLadder().fit(df.select("origin", "dev"), df["claims"])
+    assert cl.factors_["dev"].to_list() == [3]
+    with pytest.raises(ValueError, match="needs a development factor"):
+        cl.predict_ultimate()
+    # With its latest value, it only needs lag 3.
+    known = df.with_columns(pl.col("claims").fill_null(4.0))
+    assert triangle_summary(known, value="claims")["n_missing_factors"].item() == 0
 
 
 def test_machine_epsilon():
@@ -513,7 +637,9 @@ def test_triangle_summary_errors(df):
             triangle_summary(df, **{argument: "claims"})
         with pytest.raises(TypeError, match="lob must be numeric"):
             triangle_summary(df, **{argument: "lob"})
-    with pytest.raises(ValueError, match="paid must not contain null, NaN"):
+    with pytest.raises(ValueError, match="paid must not contain NaN or infinite"):
         triangle_summary(df.with_columns(paid=pl.lit(float("nan"))), value="paid")
+    with pytest.raises(ValueError, match="paid must not contain null, NaN"):
+        triangle_summary(df.with_columns(paid=pl.lit(None, pl.Float64)), weight="paid")
     with pytest.raises(ValueError, match="Column 'paid' must not be negative"):
         triangle_summary(df.with_columns(-pl.col("paid")), weight="paid")

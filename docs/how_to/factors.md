@@ -65,6 +65,10 @@ print(excluded.factors_.filter(pl.col("dev") == 4).select("dev", "n_links", "f")
 Because the weight is a column of your data, it stays with its cell when the
 triangle grows by the next diagonal.
 
+If the value of a cell itself is wrong or missing, the link out of it is
+affected as well. Give the value as null then, see
+[Values that are unknown](triangles.md#values-that-are-unknown).
+
 ## Cumulative claims of zero
 
 Small or young portfolios often have origin periods without any claims at the

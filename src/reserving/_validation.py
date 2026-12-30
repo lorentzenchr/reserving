@@ -247,8 +247,24 @@ def cast_keys(
         raise ValueError(msg) from exc
 
 
-def as_float_series(values: ArrayLike, *, name: str, length: int) -> pl.Series:
-    """Convert a 1d array-like to a finite Float64 polars Series."""
+def as_float_series(
+    values: ArrayLike, *, name: str, length: int, allow_null: bool = False
+) -> pl.Series:
+    """Convert a 1d array-like to a Float64 polars Series of finite values.
+
+    With `allow_null`, a null is kept. It stands for a value that is unknown,
+    which only a polars Series can express: NaN is the result of an invalid
+    computation and is refused, as is a masked array, whose mask would be
+    ignored.
+    """
+    hint = (
+        " A value that is unknown has to be null in a polars Series."
+        if allow_null
+        else ""
+    )
+    if isinstance(values, np.ma.MaskedArray):
+        msg = f"{name} must not be a masked array, its mask would be ignored.{hint}"
+        raise TypeError(msg)
     try:
         array = values if isinstance(values, pl.Series) else np.asarray(values)
         series = pl.Series(name, array)
@@ -260,15 +276,103 @@ def as_float_series(values: ArrayLike, *, name: str, length: int) -> pl.Series:
         raise ValueError(msg)
     if not (series.dtype.is_numeric() or series.dtype == pl.Boolean):
         msg = f"{name} must be numeric, got dtype {series.dtype}."
+        if series.dtype == pl.Object:
+            msg += hint
         raise TypeError(msg)
     if series.len() != length:
         msg = f"{name} has {series.len()} elements, but X has {length} rows."
         raise ValueError(msg)
     series = series.cast(pl.Float64)
-    if series.null_count() > 0 or not series.is_finite().all():
+    if allow_null:
+        # is_finite is null for a null, which `all` ignores.
+        if not series.is_finite().all():
+            msg = (
+                f"{name} must not contain NaN or infinite values.{hint} For a "
+                "Series with NaN for unknown values, use fill_nan(None)."
+            )
+            raise ValueError(msg)
+    elif series.null_count() > 0 or not series.is_finite().all():
         msg = f"{name} must not contain null, NaN or infinite values."
         raise ValueError(msg)
     return series
+
+
+def _unknown_after_latest(
+    cells: pl.DataFrame, keys: Keys, *, column: str, position: pl.Expr
+) -> pl.DataFrame:
+    """Rows with a null in `column` after the latest known diagonal of their group.
+
+    `position` is the calendar position of a cell. A group without any known
+    value has no such diagonal, all its rows are returned.
+    """
+    known = pl.col(column).is_not_null()
+    latest = over(pl.when(known).then(position).max(), keys.groups)
+    return cells.filter(~known & ((position > latest) | latest.is_null()))
+
+
+def _origins_without_value(
+    cells: pl.DataFrame, keys: Keys, *, column: str
+) -> pl.DataFrame:
+    """Origin periods whose values in `column` are all null."""
+    return (
+        cells.group_by(keys.series)
+        .agg(_known=pl.col(column).is_not_null().any())
+        .filter(~pl.col("_known"))
+        .select(keys.series)
+        .sort(keys.series)
+    )
+
+
+def drop_unusable_unknown(
+    cells: pl.DataFrame, keys: Keys, *, column: str, position: pl.Expr
+) -> pl.DataFrame:
+    """Drop the rows for which `check_unknown` raises.
+
+    What is left is the triangle as at its latest known diagonal, without the
+    origin periods that have no known value.
+    """
+    after = _unknown_after_latest(cells, keys, column=column, position=position)
+    cells = cells.join(after, on=keys.cell, how="anti", maintain_order="left")
+    without = _origins_without_value(cells, keys, column=column)
+    return cells.join(without, on=keys.series, how="anti", maintain_order="left")
+
+
+def check_unknown(
+    cells: pl.DataFrame,
+    keys: Keys,
+    *,
+    column: str,
+    origin_length: int,
+    name: str,
+) -> None:
+    """Check where the values of `column` are unknown, i.e. null.
+
+    The rows define the shape of a triangle, also those with a null. A null is
+    therefore only possible up to the latest diagonal with a known value of
+    its group: later cells are future cells, which have no row. And an origin
+    period needs at least one known value to be projected from.
+    """
+    if cells[column].null_count() == 0:
+        return
+    position = calendar_position(keys, origin_length)
+    after = _unknown_after_latest(cells, keys, column=column, position=position)
+    if after.height > 0:
+        msg = (
+            f"{name} is null, i.e. unknown, for cells after the latest diagonal "
+            "with a known value of their group. A triangle ends at its valuation "
+            "date and has no rows for later cells. Drop these rows, e.g. the "
+            "future cells of a wide triangle that was unpivoted:"
+            f"{describe_rows(after.select(keys.cell).sort(keys.cell))}"
+        )
+        raise ValueError(msg)
+    without = _origins_without_value(cells, keys, column=column)
+    if without.height > 0:
+        msg = (
+            f"{name} is null, i.e. unknown, for all cells of the following "
+            "origin periods. They have no value to be projected from, drop "
+            f"their rows:{describe_rows(without)}"
+        )
+        raise ValueError(msg)
 
 
 # A value counts as a rounding error of zero if its absolute value is at most
@@ -341,8 +445,10 @@ def validate_triangle(
       diagonal, i.e. up to the same valuation date, unless they have reached the
       last development lag. This also fails if `origin` is not a consecutive
       index of periods, e.g. for quarters coded as 20244 and 20251.
-    - If `value` is given: the column is numeric and has no null, NaN or infinite
-      values.
+    - If `value` is given: the column is numeric and has no NaN or infinite
+      values. A null is a value that is unknown. It is only possible up to the
+      latest diagonal with a known value of its group, and every origin period
+      needs at least one known value.
 
     Parameters
     ----------
@@ -388,7 +494,16 @@ def validate_triangle(
         if value not in df.columns:
             msg = f"df is missing the column {value!r}. It has {df.columns}."
             raise ValueError(msg)
-        as_float_series(df[value], name=value, length=df.height)
+        series = as_float_series(
+            df[value], name=value, length=df.height, allow_null=True
+        )
+        check_unknown(
+            df.select(keys.cell).with_columns(_value=series),
+            keys,
+            column="_value",
+            origin_length=origin_length,
+            name=value,
+        )
 
 
 def triangle_summary(
@@ -422,8 +537,8 @@ def triangle_summary(
     origin_length : int, default=1
         Number of development periods per origin period.
     value : str or None, default=None
-        Column with the cumulative claims. It adds the columns `n_negative`
-        and `n_from_zero`.
+        Column with the cumulative claims. It adds the columns `n_null`,
+        `n_negative` and `n_from_zero`. A null is a value that is unknown.
     weight : str or None, default=None
         Column with the weights that will be passed as `sample_weight`. A link
         with a weight of 0 is excluded and does not count as a link.
@@ -442,12 +557,15 @@ def triangle_summary(
         - `n_short_origins`: number of origin periods that end before the
           latest diagonal without having reached the last development lag,
         - `n_links`: number of links, i.e. of cells with a previous cell and a
-          positive weight,
+          positive weight. If `value` is given, both values have to be known,
         - `n_factors`: number of development lags with a factor, i.e. that a
           link leads to. If `value` is given, only links that start from a
           positive value count, because only they give a factor,
         - `n_missing_factors`: number of development lags that the projection
-          of an origin period needs and that have no factor,
+          of an origin period needs and that have no factor. An origin period
+          is projected from its latest known value,
+        - `n_null`: number of cells with a value of null. Only if `value` is
+          given,
         - `n_negative`: number of links that start from a negative value. Only
           if `value` is given,
         - `n_from_zero`: number of links that start from a value of zero and
@@ -458,8 +576,9 @@ def triangle_summary(
     TypeError
         If a column has the wrong type.
     ValueError
-        If a column is missing or contains null, or `value` or `weight` contain
-        values that are not finite, or `weight` is negative.
+        If a column is missing, a key column or `weight` contains null,
+        `value` or `weight` contain values that are not finite, or `weight`
+        is negative.
 
     See Also
     --------
@@ -479,6 +598,9 @@ def triangle_summary(
     - `n_missing_factors`: `fit` works, but the `predict` methods raise for
       the cells that need these factors, unless they are supplied with the
       parameter `factors`.
+    - `n_null`: `fit` warns, and raises if a null lies after the latest
+      diagonal with a known value of its group, or if an origin period has no
+      known value.
     - `n_negative`: `fit` raises.
     - `n_from_zero`: `fit` warns for `alpha >= 1` and raises for `alpha < 1`,
       see the Notes of [`ChainLadder`][reserving.ChainLadder].
@@ -529,7 +651,9 @@ def triangle_summary(
         if column not in df.columns:
             msg = f"df is missing the column {column!r}. It has {df.columns}."
             raise ValueError(msg)
-        series = as_float_series(df[column], name=column, length=df.height)
+        series = as_float_series(
+            df[column], name=column, length=df.height, allow_null=name == "_value"
+        )
         cells = cells.with_columns(series.alias(name))
     if value is not None:
         # As in `fit` of the estimators.
@@ -550,6 +674,11 @@ def triangle_summary(
     is_link = (as_int.shift(1).over(keys.series) == as_int - 1) & (
         pl.col("_weight") > 0
     )
+    known = pl.lit(value=True)
+    if value is not None:
+        # A link needs both of its values.
+        known = pl.col("_value").is_not_null()
+        is_link = is_link & known & known.shift(1).over(keys.series)
     cells = cells.sort(keys.cell).with_columns(_is_link=is_link.fill_null(value=False))
     gives_factor = pl.col("_is_link")
     if value is not None:
@@ -561,7 +690,8 @@ def triangle_summary(
         )
         gives_factor = pl.col("_positive")
     # Lags that the projection of the youngest origin period passes through.
-    latest = cells.group_by(keys.series).agg(_latest=as_int.max())
+    # It starts from its latest known value.
+    latest = cells.group_by(keys.series).agg(_latest=as_int.filter(known).max())
     needed = aggregate(latest, keys.groups, pl.col("_latest").min())
     with_factor = cells.filter(gives_factor).select(*keys.groups, _lag=as_int).unique()
     linked = join(with_factor, needed, on=keys.groups).filter(
@@ -576,6 +706,7 @@ def triangle_summary(
         pl.col("_is_link").sum().alias("n_links"),
     ]
     if value is not None:
+        aggregations.append(pl.col("_value").null_count().alias("n_null"))
         aggregations.append(pl.col("_negative").sum().alias("n_negative"))
         aggregations.append(pl.col("_from_zero").sum().alias("n_from_zero"))
     summary = aggregate(cells, keys.groups, *aggregations)
@@ -606,5 +737,5 @@ def triangle_summary(
         *["n_links", "n_factors", "n_missing_factors"],
     ]
     if value is not None:
-        columns += ["n_negative", "n_from_zero"]
+        columns += ["n_null", "n_negative", "n_from_zero"]
     return summary.select(columns)

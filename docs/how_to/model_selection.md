@@ -57,6 +57,21 @@ print(results.sort("score", descending=True).head(5))
 scikit-learn maximises scores, so the scorer returns the negative error: the best
 model is at the top. `search.best_estimator_` is that model, refitted on all data.
 
+## Values that are unknown
+
+A cell with a value of null, see
+[Values that are unknown](triangles.md#values-that-are-unknown), cannot be
+compared with its prediction. `DiagonalSplit` keeps it in the test set as a row
+without value. `rs.make_scorer` and the method `score` of the estimators leave
+such cells out. The scorers of scikit-learn, e.g.
+`scoring="neg_mean_squared_error"`, fail on them.
+
+- **On the incremental scale**, the cell after an unknown value is left out as
+  well, because its actual increment is unknown.
+- **A diagonal that is unknown altogether** cannot be a test set: `split`
+  raises. A training set that ends on it is the triangle as at the diagonal
+  before, so its test cells are predicted over one lag more.
+
 ## Triangles that end at different dates
 
 The two triangles end at different dates: the mortgage triangle has one diagonal
