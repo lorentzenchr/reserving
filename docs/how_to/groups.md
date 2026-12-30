@@ -41,11 +41,13 @@ row, so that these can be found and left out or repaired first:
 
 ```python exec="1" source="above" result="text" session="groups"
 summary = rs.triangle_summary(both, group_by="lob", value="claims")
-print(summary.select("lob", "n_origins", "last_dev", "n_links", "n_not_positive"))
+print(summary.select("lob", "n_origins", "last_dev", "n_factors", "n_negative"))
 ```
 
-A triangle with `n_links` of 0 has no development factor, e.g. because it has a
-single diagonal. The other counts are explained in the API reference.
+A triangle with `n_factors` of 0 has no development factor, e.g. because it has a
+single diagonal or only claims of zero. One with `n_negative` above 0 has a link
+that starts from a negative value. `fit` refuses both. The other counts are
+explained in the API reference.
 
 ## Several measures of one portfolio
 

@@ -1,4 +1,5 @@
 import pickle
+import warnings
 
 import numpy as np
 import polars as pl
@@ -670,35 +671,336 @@ def test_origin_length():
 # ----------------------------------------------------------------------------
 # Data that cannot be handled
 # ----------------------------------------------------------------------------
-def test_previous_value_must_be_positive(taylor_ashe):
+def test_previous_value_must_not_be_negative(taylor_ashe):
     X, y = taylor_ashe
-    for bad in (0.0, -5.0):
-        claims = X.select(
-            y=pl.when((pl.col("origin") == 4) & (pl.col("dev") == 2))
-            .then(bad)
-            .otherwise(y)
-        )["y"]
-        with pytest.raises(
-            ValueError, match="previous cumulative value must be positive"
-        ) as excinfo:
-            ChainLadder().fit(X, claims)
-        assert f"{{'origin': 4, 'dev': 3, 'exposure': {bad}, 'weight': 1.0}}" in str(
-            excinfo.value
+    claims = _with_value(X, y, origin=4, dev=2, value=-5.0)
+    with pytest.raises(
+        ValueError, match="previous cumulative value must not be negative"
+    ) as excinfo:
+        ChainLadder().fit(X, claims)
+    assert "{'origin': 4, 'dev': 3, 'exposure': -5.0," in str(excinfo.value)
+    # The link out of this cell can be excluded.
+    cl = ChainLadder().fit(X, claims, sample_weight=_without_link(X, origin=4, dev=3))
+    assert cl.factors_["n_links"][1] == 7
+
+
+# ----------------------------------------------------------------------------
+# Cumulative values of zero
+# ----------------------------------------------------------------------------
+def _with_value(X, y, *, origin, dev, value):
+    """y with the value of one cell replaced."""
+    is_cell = (pl.col("origin") == origin) & (pl.col("dev") == dev)
+    return X.select(y=pl.when(is_cell).then(value).otherwise(y))["y"]
+
+
+def _without_link(X, *, origin, dev):
+    """Weights that exclude the link into one cell."""
+    is_cell = (pl.col("origin") == origin) & (pl.col("dev") == dev)
+    return X.select(w=pl.when(is_cell).then(0.0).otherwise(1.0))["w"]
+
+
+def _lag_2(cl):
+    return cl.factors_.filter(dev=2).row(0, named=True)
+
+
+def test_link_from_zero_enters_the_factor_by_sums(raa):
+    """alpha=1: the factor is the ratio of the column sums, zeros included."""
+    X, y = raa
+    claims = _with_value(X, y, origin=1984, dev=1, value=0.0)
+    with pytest.warns(UserWarning, match="1 link.s. start from a value of zero") as w:
+        cl = ChainLadder().fit(X, claims)
+    assert len(w) == 1
+    assert "through the sums" in str(w[0].message)
+    assert "{'origin': 1984, 'dev': 2}" in str(w[0].message)
+
+    # The nine origin periods 1981 to 1989 are observed at the lags 1 and 2.
+    lags = to_array(X.with_columns(claims=claims))[:9, :2]
+    previous, value = lags[:, 0], lags[:, 1]
+    assert previous[3] == 0
+    assert value[3] == 11555
+    lag_2 = _lag_2(cl)
+    assert lag_2["n_links"] == 9
+    assert_allclose(lag_2["volume"], previous.sum(), rtol=RTOL)
+    assert_allclose(lag_2["f"], value.sum() / previous.sum(), rtol=RTOL)
+    # The fitted values of the lag add up to the observed ones.
+    assert_allclose((lag_2["f"] * previous).sum(), value.sum(), rtol=RTOL)
+
+    # sigma: the other eight links, with their residuals against this factor.
+    used = previous > 0
+    squared_error = previous[used] * (value[used] / previous[used] - lag_2["f"]) ** 2
+    sigma = np.sqrt(squared_error.sum() / (used.sum() - 1))
+    assert_allclose(lag_2["sigma"], sigma, rtol=RTOL)
+    assert_allclose(lag_2["se"], sigma / np.sqrt(previous.sum()), rtol=RTOL)
+    links = cl.links_.filter(dev=2)
+    assert links.filter(origin=1984).select("link_ratio", "residual").row(0) == (
+        None,
+        None,
+    )
+    assert links["residual"].null_count() == 1
+    assert_allclose((links["residual"] ** 2).sum(), used.sum() - 1, rtol=RTOL)
+
+    # Without the link, the claims after the zero are missing in the factor.
+    excluded = ChainLadder().fit(
+        X, claims, sample_weight=_without_link(X, origin=1984, dev=2)
+    )
+    assert_allclose(
+        _lag_2(excluded)["f"], (value.sum() - 11555) / previous.sum(), rtol=RTOL
+    )
+    assert _lag_2(excluded)["f"] < 0.85 * lag_2["f"]
+    # The other lags do not notice, and the standard errors are defined.
+    assert_frame_equal(
+        cl.factors_.filter(pl.col("dev") > 2),
+        ChainLadder().fit(X, y).factors_.filter(pl.col("dev") > 2),
+        rel_tol=RTOL,
+    )
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert total["std"].item() > 0
+    assert_std_is_the_sum_of_its_parts(total)
+
+
+@pytest.mark.parametrize("alpha", [1, 1.5, 2, 3])
+def test_link_from_zero_is_the_limit_of_a_small_value(raa, alpha):
+    """Richman and Wüthrich (2026), eq. (2.16), and its analogue for alpha > 1."""
+    X, y = raa
+    fits = []
+    for value in (0.0, 1e-12):
+        claims = _with_value(X, y, origin=1984, dev=1, value=value)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            fits.append(ChainLadder(alpha=alpha).fit(X, claims))
+    assert_allclose(fits[0].factors_["f"], fits[1].factors_["f"], rtol=1e-7)
+    assert_allclose(fits[0].factors_["volume"], fits[1].factors_["volume"], rtol=1e-7)
+
+
+@pytest.mark.parametrize("alpha", [1.5, 2, 3])
+def test_link_from_zero_has_no_influence_for_alpha_above_one(raa, alpha):
+    X, y = raa
+    claims = _with_value(X, y, origin=1984, dev=1, value=0.0)
+    with pytest.warns(UserWarning, match="has no influence on the") as w:
+        cl = ChainLadder(alpha=alpha).fit(X, claims)
+    assert len(w) == 1
+    assert f"alpha={float(alpha)!r}, i.e. above 1" in str(w[0].message)
+    assert ("enters sigma" in str(w[0].message)) == (alpha == 2)
+    excluded = ChainLadder(alpha=alpha).fit(
+        X, claims, sample_weight=_without_link(X, origin=1984, dev=2)
+    )
+    lag_2, lag_2_excluded = _lag_2(cl), _lag_2(excluded)
+    # The link counts where it enters sigma.
+    assert lag_2["n_links"] == (9 if alpha == 2 else 8)
+    assert lag_2_excluded["n_links"] == 8
+    for column in ("volume", "f"):
+        assert_allclose(lag_2[column], lag_2_excluded[column], rtol=RTOL)
+    residual = cl.links_.filter(origin=1984, dev=2)["residual"].item()
+    if alpha == 2:
+        # The variance of the model does not depend on the previous value, so
+        # the link is an observation of sigma, with the residual 11555 - f * 0.
+        assert_allclose(
+            8 * lag_2["sigma"] ** 2,
+            7 * lag_2_excluded["sigma"] ** 2 + 11555**2,
+            rtol=RTOL,
         )
-        # The link out of this cell can be excluded.
-        weight = X.select(
-            w=pl.when((pl.col("origin") == 4) & (pl.col("dev") == 3))
-            .then(0.0)
-            .otherwise(1.0)
-        )["w"]
-        cl = ChainLadder().fit(X, claims, sample_weight=weight)
-        assert cl.factors_["n_links"][1] == 7
+        assert_allclose(residual, 11555 / lag_2["sigma"], rtol=RTOL)
+        assert_allclose((cl.links_.filter(dev=2)["residual"] ** 2).sum(), 8, rtol=RTOL)
+    else:
+        assert_allclose(lag_2["sigma"], lag_2_excluded["sigma"], rtol=RTOL)
+        assert residual is None
+
+
+@pytest.mark.parametrize("alpha", [0, 0.5, -1])
+def test_link_from_zero_has_no_factor_for_alpha_below_one(raa, alpha):
+    X, y = raa
+    claims = _with_value(X, y, origin=1984, dev=1, value=0.0)
+    with pytest.raises(
+        ValueError, match="previous cumulative value is zero for links"
+    ) as excinfo:
+        ChainLadder(alpha=alpha).fit(X, claims)
+    assert f"alpha={float(alpha)!r}, i.e. below 1" in str(excinfo.value)
+    assert "{'origin': 1984, 'dev': 2, 'exposure': 0.0, 'increment': 11555.0," in str(
+        excinfo.value
+    )
+    # The link can be excluded, as the message says.
+    weight = _without_link(X, origin=1984, dev=2)
+    excluded = ChainLadder(alpha=alpha).fit(X, claims, sample_weight=weight)
+    assert _lag_2(excluded)["n_links"] == 8
+
+
+@pytest.mark.parametrize(
+    ("alpha", "value"), [(0, 0.0), (0.5, 0.0), (0, -5.0), (1, -5.0), (2, -5.0)]
+)
+def test_unusable_link_into_a_lag_with_given_factor(raa, alpha, value):
+    """The estimate of the lag is not needed, so the link is left out."""
+    X, y = raa
+    claims = _with_value(X, y, origin=1984, dev=1, value=value)
+    with pytest.raises(ValueError, match="previous cumulative value"):
+        ChainLadder(alpha=alpha).fit(X, claims)
+    given = pl.DataFrame({"dev": [2], "f": [3.5], "sigma": [150.0], "se": [1.0]})
+    cl = ChainLadder(alpha=alpha, factors=given).fit(X, claims)  # no warning
+    lag_2 = _lag_2(cl)
+    assert (lag_2["f"], lag_2["sigma"], lag_2["source"]) == (3.5, 150.0, "override")
+    link = cl.links_.filter(origin=1984, dev=2).row(0, named=True)
+    assert (link["weight"], link["residual"]) == (0.0, None)
+    # The estimate that stays visible is the one without the link.
+    excluded = ChainLadder(alpha=alpha).fit(
+        X, claims, sample_weight=_without_link(X, origin=1984, dev=2)
+    )
+    assert_allclose(lag_2["f_raw"], _lag_2(excluded)["f"], rtol=RTOL)
+    assert cl.predict_ultimate(total=True, return_std=True)["std"].item() > 0
+
+    # A factor that is given for another lag or another group does not help.
+    other_lag = given.with_columns(dev=pl.lit(3))
+    with pytest.raises(ValueError, match="previous cumulative value"):
+        ChainLadder(alpha=alpha, factors=other_lag).fit(X, claims)
+    both = stack(a=X.with_columns(claims=claims), b=X.with_columns(claims=claims))
+    for_a = given.with_columns(lob=pl.lit("a"))
+    with pytest.raises(ValueError, match="previous cumulative value") as excinfo:
+        ChainLadder(alpha=alpha, group_by="lob", factors=for_a).fit(*xy(both))
+    assert "'lob': 'b'" in str(excinfo.value)
+    assert "'lob': 'a'" not in str(excinfo.value)
+    ChainLadder(alpha=alpha, group_by="lob", factors=given).fit(*xy(both))
+
+
+def test_no_warning_for_a_link_from_zero_into_a_lag_with_given_factor(raa):
+    X, y = raa
+    claims = _with_value(X, y, origin=1984, dev=1, value=0.0)
+    given = pl.DataFrame({"dev": [2], "f": [3.5]})
+    cl = ChainLadder(factors=given).fit(X, claims)
+    # The link can be used, so it stays in the estimate.
+    assert cl.links_.filter(origin=1984, dev=2)["weight"].item() == 1.0
+    with pytest.warns(UserWarning, match="start from a value of zero"):
+        estimated = ChainLadder().fit(X, claims)
+    assert_allclose(_lag_2(cl)["f_raw"], _lag_2(estimated)["f"], rtol=RTOL)
+
+    # A factor that is given for another group does not silence the warning.
+    both = stack(a=X.with_columns(claims=claims), b=X.with_columns(claims=claims))
+    for_a = given.with_columns(lob=pl.lit("a"))
+    with pytest.warns(UserWarning, match="1 link.s. start from a value") as w:
+        ChainLadder(group_by="lob", factors=for_a).fit(*xy(both))
+    assert "'lob': 'b'" in str(w[0].message)
+    assert "'lob': 'a'" not in str(w[0].message)
+
+
+def test_no_warning_for_a_link_from_zero_outside_of_last_n(raa):
+    X, y = raa
+    claims = _with_value(X, y, origin=1984, dev=1, value=0.0)
+    # The link into lag 2 of 1984 lies on the 5th diagonal of 10.
+    with pytest.warns(UserWarning, match="start from a value of zero"):
+        ChainLadder(last_n=6).fit(X, claims)
+    cl = ChainLadder(last_n=5).fit(X, claims)
+    assert cl.links_.filter(origin=1984, dev=2)["weight"].item() == 0.0
+    assert _lag_2(cl)["n_links"] == 5
+
+
+@pytest.mark.parametrize("alpha", [1, 2])
+def test_weight_of_a_link_from_zero(raa, alpha):
+    """The weight multiplies what the link adds to the factor and to sigma."""
+    X, y = raa
+    claims = _with_value(X, y, origin=1984, dev=1, value=0.0)
+    is_link = (pl.col("origin") == 1984) & (pl.col("dev") == 2)
+    weight = X.select(w=pl.when(is_link).then(2.5).otherwise(1.0))["w"]
+    with pytest.warns(UserWarning, match="1 link.s. start from a value of zero"):
+        cl = ChainLadder(alpha=alpha).fit(X, claims, sample_weight=weight)
+    excluded = ChainLadder(alpha=alpha).fit(
+        X, claims, sample_weight=_without_link(X, origin=1984, dev=2)
+    )
+    lag_2, lag_2_excluded = _lag_2(cl), _lag_2(excluded)
+    residual = cl.links_.filter(is_link)["residual"].item()
+    if alpha == 1:
+        volume = lag_2_excluded["volume"]
+        assert_allclose(
+            lag_2["f"], lag_2_excluded["f"] + 2.5 * 11555 / volume, rtol=RTOL
+        )
+        assert residual is None
+    else:
+        assert_allclose(
+            8 * lag_2["sigma"] ** 2,
+            7 * lag_2_excluded["sigma"] ** 2 + 2.5 * 11555**2,
+            rtol=RTOL,
+        )
+        assert_allclose(residual, 11555 * 2.5**0.5 / lag_2["sigma"], rtol=RTOL)
+
+
+@pytest.mark.parametrize("alpha", [0, 1, 2])
+def test_link_from_zero_to_zero_is_not_used(taylor_ashe, alpha):
+    """An origin period without any claims changes nothing."""
+    X, y = taylor_ashe
+    df = X.with_columns(claims=y)
+    nothing = pl.DataFrame(
+        {"origin": [0] * 10, "dev": range(1, 11), "claims": [0.0] * 10}
+    )
+    cl = ChainLadder(alpha=alpha).fit(*xy(pl.concat([nothing, df])))  # no warning
+    reference = ChainLadder(alpha=alpha).fit(X, y)
+    assert_frame_equal(cl.factors_, reference.factors_, rel_tol=RTOL)
+    links = cl.links_.filter(origin=0)
+    assert links["link_ratio"].null_count() == links.height == 9
+    assert links["residual"].null_count() == 9
+    assert_frame_equal(
+        cl.predict_ultimate(total=True, return_std=True),
+        reference.predict_ultimate(total=True, return_std=True),
+        rel_tol=RTOL,
+    )
+
+
+@pytest.mark.parametrize("alpha", [1, 2])
+def test_lag_whose_links_all_start_from_zero(alpha):
+    """There is no factor, as for a lag without links."""
+    df = pl.DataFrame(
+        {
+            "origin": [1, 1, 1, 1, 2, 2, 2, 3, 3, 4],
+            "dev": [1, 2, 3, 4, 1, 2, 3, 1, 2, 1],
+            "claims": [0.0, 5.0, 9.0, 10.0, 0.0, 7.0, 14.0, 0.0, 6.0, 0.0],
+        }
+    )
+    with pytest.warns(UserWarning) as w:
+        cl = ChainLadder(alpha=alpha).fit(*xy(df))
+    assert [str(warning.message)[:30] for warning in w] == [
+        "3 link(s) start from a value o",
+        "The latest observed value of 1",
+    ]
+    message = str(w[0].message)
+    assert "This does not hold for the following lags. They have no factor" in message
+    assert message.endswith("factors:\n  {'dev': 2}")
+    lag_2 = _lag_2(cl)
+    assert (lag_2["n_links"], lag_2["volume"], lag_2["f"]) == (3, 0.0, None)
+    assert (lag_2["sigma"], lag_2["se"]) == (None, None)
+    assert cl.links_.filter(dev=2)["residual"].null_count() == 3
+    lag_3, lag_4 = cl.factors_.filter(pl.col("dev") > 2).iter_rows(named=True)
+    assert lag_3["f"] == pytest.approx(23 / 12 if alpha == 1 else 143 / 74)
+    # sigma of the last lag is not extrapolated from a lag without sigma.
+    assert lag_3["sigma"] > 0
+    assert (lag_4["f"], lag_4["sigma"]) == (pytest.approx(10 / 9), None)
+    with pytest.raises(ValueError, match="needs a development factor"):
+        cl.predict_ultimate()
+    # With the factor given, the warning is gone and the projection works.
+    given = pl.DataFrame({"dev": [2], "f": [2.0]})
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "The latest observed value")
+        cl = ChainLadder(alpha=alpha, factors=given).fit(*xy(df))
+    assert cl.predict_ultimate()["ultimate"].to_list() == pytest.approx(
+        [10.0, 14 * 10 / 9, 6 * lag_3["f"] * 10 / 9, 0.0]
+    )
+    # A triangle of zeros only has no factor at all.
+    with pytest.raises(ValueError, match="starts from a positive value"):
+        ChainLadder(alpha=alpha).fit(df.drop("claims"), [0.0] * df.height)
+
+
+def test_sigma_extrapolation_counts_the_links_in_sigma(taylor_ashe):
+    """One link with a positive previous value is a single link for sigma."""
+    X, y = taylor_ashe
+    claims = _with_value(X, y, origin=2, dev=8, value=0.0)
+    with pytest.warns(UserWarning, match="start from a value of zero"):
+        cl = ChainLadder().fit(X, claims)
+    factors = cl.factors_.filter(pl.col("dev") >= 7)
+    assert factors["n_links"].to_list() == [4, 3, 2, 1]
+    sigma2 = (factors["sigma"] ** 2).to_list()
+    for k in (2, 3):  # the lags 9 and 10
+        expected = min(sigma2[k - 1] ** 2 / sigma2[k - 2], sigma2[k - 2], sigma2[k - 1])
+        assert_allclose(sigma2[k], expected, rtol=RTOL)
 
 
 def test_data_without_links():
     diagonal = pl.DataFrame({"origin": [1, 2, 3], "dev": [3, 2, 1]})
     with pytest.raises(
-        ValueError, match=r"No development factor can be estimated.*used\.$"
+        ValueError, match=r"No development factor can be estimated.*positive value\.$"
     ):
         ChainLadder().fit(diagonal, [3.0, 2.0, 1.0])
     # A tail alone does not help: the lags before it have no factor.

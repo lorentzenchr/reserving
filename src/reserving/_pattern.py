@@ -129,15 +129,13 @@ def apply_smoother(
     ).fill_nan(None)
 
 
-def apply_overrides(
-    factors: pl.DataFrame, overrides: pl.DataFrame, keys: Keys, cells: pl.DataFrame
+def check_overrides(
+    overrides: pl.DataFrame, keys: Keys, cells: pl.DataFrame
 ) -> pl.DataFrame:
-    """Replace or add factors by the user-given ones.
+    """Validate the user-given factors and bring them into normal form.
 
     Parameters
     ----------
-    factors : polars.DataFrame
-        Factors after estimation and smoothing.
     overrides : polars.DataFrame
         Frame with the lag column and `f`, optionally `sigma`, `se` and group
         columns. Other columns are ignored, so that the `factors_` of another
@@ -146,14 +144,18 @@ def apply_overrides(
     keys : Keys
         Names of the key columns.
     cells : polars.DataFrame
-        The training cells. They define the groups.
+        The training cells. They define the groups and the types of the key
+        columns.
+
+    Returns
+    -------
+    polars.DataFrame
+        One row per group of the training data and development lag with a given
+        factor, with the group columns, the lag column and the columns `_f`,
+        `_sigma` and `_se`.
 
     Notes
     -----
-    An overridden factor takes `sigma` and `se` from the overrides as well, and
-    has none if they are not given. The estimated values describe the estimated
-    factor, not the one that replaces it.
-
     Lags beyond the last observed lag extend the development. They have to
     continue it without a gap: a lag far away, e.g. by a typing error, would
     otherwise define a huge and mostly empty development.
@@ -172,7 +174,7 @@ def apply_overrides(
     # not become the lag 2.
     converted_keys = cast_keys(
         overrides,
-        {c: factors.schema[c] for c in on},
+        {c: cells.schema[c] for c in on},
         name="factors",
         reference="the training data",
     )
@@ -217,8 +219,33 @@ def apply_overrides(
         # Overrides without (some) group columns apply to all groups.
         groups = cells.select(keys.groups).unique()
         overrides = join(groups, overrides, on=on_groups, how="inner")
+    overrides = overrides.select(*keys.lag, "_f", "_sigma", "_se")
+    _check_extension(overrides, keys, cells)
+    return overrides
+
+
+def apply_overrides(
+    factors: pl.DataFrame, overrides: pl.DataFrame, keys: Keys
+) -> pl.DataFrame:
+    """Replace or add factors by the user-given ones.
+
+    Parameters
+    ----------
+    factors : polars.DataFrame
+        Factors after estimation and smoothing.
+    overrides : polars.DataFrame
+        The given factors as returned by `check_overrides`.
+    keys : Keys
+        Names of the key columns.
+
+    Notes
+    -----
+    An overridden factor takes `sigma` and `se` from the overrides as well, and
+    has none if they are not given. The estimated values describe the estimated
+    factor, not the one that replaces it.
+    """
     is_override = pl.col("_f").is_not_null()
-    result = (
+    return (
         factors.join(overrides, on=keys.lag, how="full", coalesce=True)
         .with_columns(
             n_links=pl.col("n_links").fill_null(0),
@@ -230,15 +257,17 @@ def apply_overrides(
         .select(factors.columns)
         .sort(keys.lag)
     )
-    _check_extension(result, keys, cells)
-    return result
 
 
-def _check_extension(factors: pl.DataFrame, keys: Keys, cells: pl.DataFrame) -> None:
-    """Raise if factors beyond the last observed lag leave a gap."""
+def _check_extension(overrides: pl.DataFrame, keys: Keys, cells: pl.DataFrame) -> None:
+    """Raise if given factors beyond the last observed lag leave a gap.
+
+    Estimated factors never go beyond the last observed lag, so the given
+    ones alone decide.
+    """
     ends = aggregate(cells, keys.groups, pl.col(keys.dev).max().alias("_end"))
     beyond = (
-        join(factors.filter(pl.col("f").is_not_null()), ends, on=keys.groups)
+        join(overrides, ends, on=keys.groups)
         .with_columns(pl.col(keys.dev).cast(pl.Int64), pl.col("_end").cast(pl.Int64))
         .filter(pl.col(keys.dev) > pl.col("_end"))
         .sort(keys.lag)

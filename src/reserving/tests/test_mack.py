@@ -877,6 +877,65 @@ def test_r_mortgage_tail(mortgage):
     )
 
 
+def test_r_raa_link_from_zero_alpha_2(raa):
+    """A link from zero is an observation of sigma for alpha = 2, as in R.
+
+    For other values of alpha, R fails on a previous value of zero.
+    """
+    # library(ChainLadder)
+    # options(digits = 16)
+    # tri <- RAA
+    # tri["1984", "1"] <- 0
+    # m <- MackChainLadder(tri, alpha = 2, est.sigma = "Mack")
+    # m$f[1]; m$sigma[1]; m$f.se[1]
+    # m$FullTriangle[, 10]; m$Mack.S.E[, 10]; m$Total.Mack.S.E
+    X, y = raa
+    is_cell = (pl.col("origin") == 1984) & (pl.col("dev") == 1)
+    claims = X.select(y=pl.when(is_cell).then(0.0).otherwise(y))["y"]
+    with pytest.warns(UserWarning, match="1 link.s. start from a value of zero"):
+        cl = ChainLadder(alpha=2).fit(X, claims)
+    lag_2 = cl.factors_.filter(dev=2).row(0, named=True)
+    assert_allclose(lag_2["f"], 2.32380267860448, rtol=RTOL)
+    assert_allclose(lag_2["sigma"], 5543.294650361466, rtol=RTOL)
+    assert_allclose(lag_2["se"], 0.7672995539280987, rtol=RTOL)
+    result = cl.predict_ultimate(return_std=True)
+    assert_allclose(
+        result["ultimate"],
+        [
+            18834.00000000000,
+            16857.95391705069,
+            24058.54834577462,
+            28643.93706345010,
+            28828.27566669398,
+            19195.97778551369,
+            17326.90052930443,
+            23263.09571907037,
+            15017.56613233766,
+            13344.63132796524,
+        ],
+        rtol=RTOL,
+    )
+    assert_allclose(
+        result["std"],
+        [
+            0.0000000000000,
+            208.7574515355907,
+            572.0110596912473,
+            662.2340051920444,
+            1218.3191658358016,
+            2155.9431085252727,
+            2432.2756068309800,
+            4354.7834776312620,
+            6078.9875407752806,
+            17146.0433990808669,
+        ],
+        rtol=RTOL,
+        atol=1e-6,
+    )
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert_allclose(total["std"], 19749.95653335288, rtol=RTOL)
+
+
 # ----------------------------------------------------------------------------
 # The recursion of Mack (1999) equals the closed formulas of Mack (1993)
 # ----------------------------------------------------------------------------

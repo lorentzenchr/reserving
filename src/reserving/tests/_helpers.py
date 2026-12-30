@@ -185,7 +185,9 @@ def reference_chain_ladder(
 
     This is an independent implementation for tests with plain loops over
     dictionaries. Origin periods may start and end at any lag, and a weight of
-    zero excludes a link.
+    zero excludes a link. Values may be zero, but not negative: a link from
+    zero to zero is not used, and one from zero to another value enters the
+    factor for alpha = 1 and sigma for alpha = 2.
 
     Parameters
     ----------
@@ -198,7 +200,8 @@ def reference_chain_ladder(
     -------
     dict
         factors: mapping lag -> dict with f, sigma2 (None if unknown), volume
-            and n_links, for every lag with a link of positive weight;
+            and n_links, for every lag with a link of positive weight that
+            starts from a positive value;
         ultimate: mapping origin -> ultimate, None if a factor is missing;
         variance: mapping origin -> variance of the ultimate, None if a factor
             or a sigma is missing;
@@ -221,27 +224,38 @@ def reference_chain_ladder(
             for row in observed.values()
             if lag in row and lag - 1 in row and row[lag][1] > 0
         ]
-        if not links:
+        positive = [link for link in links if link[0] > 0]
+        from_zero = [
+            (value, w) for previous, value, w in links if previous == 0 != value
+        ]
+        if not positive:
             continue
-        volume = sum(w * previous**alpha for previous, _, w in links)
-        f = sum(w * previous**alpha * value / previous for previous, value, w in links)
-        f /= volume
-        sigma2 = None
-        if len(links) > 1:
-            sigma2 = sum(
-                w * previous**alpha * (value / previous - f) ** 2
-                for previous, value, w in links
-            ) / (len(links) - 1)
+        volume = sum(w * previous**alpha for previous, _, w in positive)
+        numerator = sum(
+            w * previous**alpha * value / previous for previous, value, w in positive
+        )
+        n_sigma = len(positive)
+        if alpha == 1:
+            numerator += sum(w * value for value, w in from_zero)
+        f = numerator / volume
+        sigma2 = sum(
+            w * previous**alpha * (value / previous - f) ** 2
+            for previous, value, w in positive
+        )
+        if alpha == 2:
+            sigma2 += sum(w * value**2 for value, w in from_zero)
+            n_sigma += len(from_zero)
         factors[lag] = {
             "f": f,
-            "sigma2": sigma2,
+            "sigma2": sigma2 / (n_sigma - 1) if n_sigma > 1 else None,
             "volume": volume,
-            "n_links": len(links),
+            "n_links": len(positive) + (len(from_zero) if alpha in (1, 2) else 0),
+            "n_sigma": n_sigma,
         }
     # Mack (1993): sigma of a lag with one link from the two lags before.
     for lag in sorted(factors):
         one, two = factors.get(lag - 1), factors.get(lag - 2)
-        if factors[lag]["n_links"] != 1 or one is None or two is None:
+        if factors[lag]["n_sigma"] != 1 or one is None or two is None:
             continue
         if one["sigma2"] is None or two["sigma2"] is None:
             continue

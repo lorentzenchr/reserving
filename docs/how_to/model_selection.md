@@ -76,6 +76,13 @@ like the squared error, is minimised by the expected value. Absolute and
 percentage errors are minimised by a median-like value, which is too low for
 claims.
 
+The Gamma deviance needs positive values. An origin period that is at zero on
+the latest diagonal of a training set is predicted as zero, and the score of
+this split is then NaN. With such data, use a metric that is defined at zero,
+e.g. the squared error. Note also that a candidate with `alpha < 1` cannot be
+fitted if a link leads from zero to another value, see
+[Cumulative claims of zero](factors.md#cumulative-claims-of-zero).
+
 The scorer offers several notions of error:
 
 | Argument | Choices |

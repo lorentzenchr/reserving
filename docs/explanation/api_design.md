@@ -97,7 +97,8 @@ $$
 - $\alpha = 1$ is the classical volume-weighted chain ladder, $\alpha = 0$ the simple
   average of link ratios, $\alpha = 2$ ordinary least squares through the origin.
 - $w_{i,j} \ge 0$ are user weights with default 1. A weight of 0 excludes a link.
-- $n_j$ is the number of links with positive weight.
+- $n_j$ is the number of links with positive weight that start from a positive
+  value. Links that start from zero follow their own rule ([§18]).
 - $Y$, $X$ and $W$ are not the arguments of `fit`. There, `X` holds the keys of
   the cells, `y` their cumulative claims and `sample_weight` the user weights
   $w_{i,j}$. The estimator builds the links and the regression from them ([§5]).
@@ -281,7 +282,7 @@ lag:
 | Column | Meaning |
 |---|---|
 | `dev` | Lag the factor develops to |
-| `n_links` | Number of links with positive weight |
+| `n_links` | Number of links that enter the factor or `sigma` |
 | `volume` | $\sum_i w_{i,j} \, C_{i,j-1}^{\alpha}$ |
 | `f_raw` | Estimated factor |
 | `f_smooth` | Factor after smoothing |
@@ -955,19 +956,34 @@ in one polars query for all groups. All output frames carry the group columns.
 
 **Edge cases** fail loudly instead of being repaired silently:
 
-- a previous value that is zero or negative: error that names the cells, unless
-  their weight is 0. This holds for every $\alpha$, because neither the link
-  ratio nor its variance is meaningful then. Excluding such links is not a
-  neutral repair: it leaves the claims that follow a zero out of the factor.
-  The message says so and names alternatives;
-- a lag without any link with positive weight: no factor, and an error when a
+- a previous value that is negative: error that names the cells, unless their
+  weight is 0 or the factor of the lag is given by `factors`;
+- a previous value of exactly zero: a link from zero to zero is not used. For
+  a link from zero to another value, the factor is the limit of a previous
+  value that tends to zero: the link enters it for $\alpha = 1$, has no
+  influence for $\alpha > 1$, and is an error for $\alpha < 1$, where the limit
+  is infinite. $\hat\sigma_j$ has no finite limit for $\alpha < 2$, so it
+  follows a rule: the link enters it only for $\alpha = 2$, where the variance
+  of the model does not depend on the previous value. `fit` warns and names the
+  cells, because the standard errors do not reflect claims that emerge from
+  zero, and because for $\alpha > 1$ the claims that follow a zero are not in
+  the factor. Three alternatives were rejected. An error for every such link,
+  as in version 0.1, leaves the user no choice but to exclude it. Excluding it
+  leaves the claims that follow a zero out of the factor. A small constant in
+  place of the zero, as in Richman & Wüthrich (2026), gives the limit of the
+  factor up to an arbitrary number, makes $\hat\sigma_j$ depend on this number
+  without bound, and is only needed where no closed form exists ([§12]). For
+  the same reason there is no tolerance: a tiny positive value is a regular
+  link;
+- a lag without any link with positive weight that starts from a positive
+  value: no factor, and an error when a
   prediction needs it. The end of development is the later of the last observed
   lag and the last lag with a factor, so this includes the last lags.
   `predict(X)` only fails for the cells of `X` that need the missing factor,
   the methods without `X` fail if any origin needs it;
 - a group without any factor at all: error in `fit`, because every prediction
   would silently equal the latest observed value. `triangle_summary` lists such
-  groups beforehand;
+  groups beforehand, with `n_factors` of 0;
 - a latest value that is zero or negative: warning in `fit`. Chain ladder
   develops it by multiplication, so the ultimate is zero or negative. Its
   standard error is NaN, also in the total of its group, because the variance of
@@ -1060,6 +1076,8 @@ The code is laid out for the extensions:
   calculation and inclusion of a tail factor. *ASTIN Bulletin* 29(2), 361-366.
 - Martínez-Miranda, M. D., Nielsen, J. P., Verrall, R. (2012). Double chain
   ladder. *ASTIN Bulletin* 42(1), 59-76.
+- Richman, R., Wüthrich, M. V. (2026). One-shot individual claims reserving.
+  [arXiv:2603.11660](https://arxiv.org/abs/2603.11660).
 
 [§3]: #3-the-model
 [§4]: #4-data-container

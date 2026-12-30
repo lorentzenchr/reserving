@@ -376,7 +376,8 @@ def triangle_summary(
     origin_length : int, default=1
         Number of development periods per origin period.
     value : str or None, default=None
-        Column with the cumulative claims. It adds the column `n_not_positive`.
+        Column with the cumulative claims. It adds the columns `n_negative`
+        and `n_from_zero`.
     weight : str or None, default=None
         Column with the weights that will be passed as `sample_weight`. A link
         with a weight of 0 is excluded and does not count as a link.
@@ -396,10 +397,15 @@ def triangle_summary(
           latest diagonal without having reached the last development lag,
         - `n_links`: number of links, i.e. of cells with a previous cell and a
           positive weight,
+        - `n_factors`: number of development lags with a factor, i.e. that a
+          link leads to. If `value` is given, only links that start from a
+          positive value count, because only they give a factor,
         - `n_missing_factors`: number of development lags that the projection
-          of an origin period needs, but that no link leads to,
-        - `n_not_positive`: number of links that start from a value that is not
-          positive. Only if `value` is given.
+          of an origin period needs and that have no factor,
+        - `n_negative`: number of links that start from a negative value. Only
+          if `value` is given,
+        - `n_from_zero`: number of links that start from a value of zero and
+          lead to a value that is not zero. Only if `value` is given.
 
     Raises
     ------
@@ -421,12 +427,19 @@ def triangle_summary(
     - `n_duplicates`, `n_gaps`, `n_short_origins`: `fit` raises, as does
       [`validate_triangle`][reserving.validate_triangle]. With duplicates, the
       other counts of the group are not reliable.
-    - `n_links` of 0: `fit` raises, because no development factor can be
-      estimated. This is the case for a triangle with a single diagonal.
+    - `n_factors` of 0: `fit` raises, because no development factor can be
+      estimated. This is the case for a triangle with a single diagonal, and
+      for one whose links all start from zero.
     - `n_missing_factors`: `fit` works, but the `predict` methods raise for
       the cells that need these factors, unless they are supplied with the
       parameter `factors`.
-    - `n_not_positive`: `fit` raises.
+    - `n_negative`: `fit` raises.
+    - `n_from_zero`: `fit` warns for `alpha >= 1` and raises for `alpha < 1`,
+      see the Notes of [`ChainLadder`][reserving.ChainLadder].
+
+    `fit` neither raises nor warns for a link into a development lag whose
+    factor is given with the parameter `factors`, and a given factor also
+    counts as a factor. The summary does not know the given factors.
 
     The parameter `last_n` of the estimator excludes further links. The
     summary does not know it.
@@ -484,11 +497,20 @@ def triangle_summary(
         pl.col("_weight") > 0
     )
     cells = cells.sort(keys.cell).with_columns(_is_link=is_link.fill_null(value=False))
+    gives_factor = pl.col("_is_link")
+    if value is not None:
+        previous = pl.col("_value").shift(1).over(keys.series)
+        cells = cells.with_columns(
+            _negative=pl.col("_is_link") & (previous < 0),
+            _from_zero=pl.col("_is_link") & (previous == 0) & (pl.col("_value") != 0),
+            _positive=pl.col("_is_link") & (previous > 0),
+        )
+        gives_factor = pl.col("_positive")
     # Lags that the projection of the youngest origin period passes through.
     latest = cells.group_by(keys.series).agg(_latest=as_int.max())
     needed = aggregate(latest, keys.groups, pl.col("_latest").min())
-    linked = cells.filter("_is_link").select(*keys.groups, _lag=as_int).unique()
-    linked = join(linked, needed, on=keys.groups).filter(
+    with_factor = cells.filter(gives_factor).select(*keys.groups, _lag=as_int).unique()
+    linked = join(with_factor, needed, on=keys.groups).filter(
         pl.col("_lag") > pl.col("_latest")
     )
 
@@ -500,9 +522,8 @@ def triangle_summary(
         pl.col("_is_link").sum().alias("n_links"),
     ]
     if value is not None:
-        previous = pl.col("_value").shift(1).over(keys.series)
-        cells = cells.with_columns(_not_positive=pl.col("_is_link") & (previous <= 0))
-        aggregations.append(pl.col("_not_positive").sum().alias("n_not_positive"))
+        aggregations.append(pl.col("_negative").sum().alias("n_negative"))
+        aggregations.append(pl.col("_from_zero").sum().alias("n_from_zero"))
     summary = aggregate(cells, keys.groups, *aggregations)
     counts = {
         "n_duplicates": count(_duplicates(df, keys), "n_duplicates"),
@@ -510,6 +531,7 @@ def triangle_summary(
         "n_short_origins": count(
             _short_origins(df, keys, origin_length=origin_length), "n_short_origins"
         ),
+        "n_factors": count(with_factor, "n_factors"),
         "_n_linked": count(linked, "_n_linked"),
         "_latest": needed,
     }
@@ -517,15 +539,18 @@ def triangle_summary(
         summary = join(summary, frame, on=keys.groups)
     n_needed = pl.col("last_dev").cast(pl.Int64) - pl.col("_latest")
     summary = summary.with_columns(
-        pl.col("n_duplicates", "n_gaps", "n_short_origins", "_n_linked").fill_null(0)
+        pl.col(
+            "n_duplicates", "n_gaps", "n_short_origins", "n_factors", "_n_linked"
+        ).fill_null(0)
     ).with_columns(
         n_missing_factors=(n_needed - pl.col("_n_linked")).cast(pl.get_index_type())
     )
     columns = [
         *keys.groups,
         *["n_origins", "n_cells", "first_dev", "last_dev"],
-        *["n_duplicates", "n_gaps", "n_short_origins", "n_links", "n_missing_factors"],
+        *["n_duplicates", "n_gaps", "n_short_origins"],
+        *["n_links", "n_factors", "n_missing_factors"],
     ]
     if value is not None:
-        columns.append("n_not_positive")
+        columns += ["n_negative", "n_from_zero"]
     return summary.select(columns)

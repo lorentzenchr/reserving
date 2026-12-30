@@ -65,10 +65,50 @@ print(excluded.factors_.filter(pl.col("dev") == 4).select("dev", "n_links", "f")
 Because the weight is a column of your data, it stays with its cell when the
 triangle grows by the next diagonal.
 
-A link that starts from a value of zero or below has no link ratio, and `fit`
-refuses it. A weight of zero lets the fit run, but it is not a neutral repair:
-the claims that follow a zero are then left out of the factor, which becomes too
-low. Longer origin periods or fewer groups are the better remedy.
+## Cumulative claims of zero
+
+Small or young portfolios often have origin periods without any claims at the
+first lags. A link that starts from zero has no link ratio. The classical chain
+ladder, `alpha=1`, does not need one: its factor is the sum of the claims at a lag
+divided by the sum at the lag before, and such a link is part of both sums. The
+example sets the first value of the accident year 1984 of the RAA triangle to zero:
+
+```python exec="1" source="above" result="text" session="factors"
+import warnings
+
+from reserving.datasets import load_raa
+
+is_cell = (pl.col("origin") == 1984) & (pl.col("dev") == 1)
+raa = load_raa().with_columns(claims=pl.when(is_cell).then(0.0).otherwise("claims"))
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    zero = rs.ChainLadder().fit(raa.select("origin", "dev"), raa["claims"])
+print(caught[0].message)
+print(zero.factors_.filter(pl.col("dev") == 2).select("dev", "n_links", "f", "sigma"))
+```
+
+- **`fit` warns**, because the link cannot enter `sigma`. The standard errors that
+  need the factor of this lag do not reflect claims that emerge from zero and may
+  be too low.
+- **Excluding the link is not a neutral repair.** With a weight of zero on the
+  cell (1984, 2), the 11,555 that follow the zero are left out of the factor,
+  which drops from 4.05 to 3.33. Such claims will occur again.
+- **Other values of `alpha` treat the link differently**, and `alpha < 1` cannot
+  use it at all, see
+  [Links that start from zero](../explanation/chain_ladder.md#links-that-start-from-zero).
+- **Only a value of exactly zero is treated this way.** A tiny value such as
+  1e-12, e.g. the rounding error of a sum, starts a regular link with a huge link
+  ratio, which inflates `sigma` and the standard errors. Set it to zero first.
+- **A link from zero to zero is not used.** An origin period without claims
+  changes nothing.
+- **A lag whose links all start from zero has no factor.** It has to be
+  [given](#set-factors-by-judgement). If links from zero are frequent, longer
+  origin periods, fewer groups or a later first lag are the better remedy.
+- **A value below zero is refused** as the start of a link, unless the link is
+  excluded or the factor of its lag is [given](#set-factors-by-judgement).
+- **A latest value of zero stays zero.** Chain ladder develops by multiplication,
+  so no factor helps an origin period that has no claims yet. `fit` warns, and
+  the standard error of this origin period and of the total of its group is NaN.
 
 ## Set factors by judgement
 

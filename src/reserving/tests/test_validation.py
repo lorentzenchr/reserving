@@ -324,10 +324,26 @@ def _triangles_with_problems() -> pl.DataFrame:
         "previous value of zero": ta.with_columns(
             claims=pl.when(is_cell(9, 1)).then(0.0).otherwise("claims")
         ),
+        "negative previous value": ta.with_columns(
+            claims=pl.when(is_cell(9, 1)).then(-1.0).otherwise("claims")
+        ),
+        "origin period of zeros": ta.with_columns(
+            claims=pl.when(pl.col("origin") == 1).then(0.0).otherwise("claims")
+        ),
+        "first lag of zeros": ta.with_columns(
+            claims=pl.when((pl.col("dev") == 1) & (pl.col("origin") < 10))
+            .then(0.0)
+            .otherwise("claims")
+        ),
+        "triangle of zeros": ta.with_columns(claims=pl.lit(0.0)),
         "no link into the last lag": ta,
     }
+    variants["excluded link from zero"] = variants["previous value of zero"]
     df = stack(**variants)
-    excluded = (pl.col("lob") == "no link into the last lag") & (pl.col("dev") == 10)
+    is_lob = lambda lob: pl.col("lob") == lob
+    excluded = (is_lob("no link into the last lag") & (pl.col("dev") == 10)) | (
+        is_lob("excluded link from zero") & is_cell(9, 2)
+    )
     return df.with_columns(w=pl.when(excluded).then(0.0).otherwise(1.0))
 
 
@@ -338,11 +354,11 @@ def test_triangle_summary():
     assert summary.columns == [
         *["lob", "n_origins", "n_cells", "first_dev", "last_dev"],
         *["n_duplicates", "n_gaps", "n_short_origins"],
-        *["n_links", "n_missing_factors", "n_not_positive"],
+        *["n_links", "n_factors", "n_missing_factors", "n_negative", "n_from_zero"],
     ]
     rows = {row["lob"]: row for row in summary.iter_rows(named=True)}
     counts = ["n_duplicates", "n_gaps", "n_short_origins"]
-    counts += ["n_missing_factors", "n_not_positive"]
+    counts += ["n_missing_factors", "n_negative", "n_from_zero"]
     fine = rows["fine"]
     assert fine == {
         "lob": "fine",
@@ -351,16 +367,44 @@ def test_triangle_summary():
         "first_dev": 1,
         "last_dev": 10,
         "n_links": 45,
+        "n_factors": 9,
         **dict.fromkeys(counts, 0),
     }
     # Every other group differs from it in the count of its problem.
     expected = {
-        "single diagonal": {"n_cells": 10, "last_dev": 1, "n_links": 0},
-        "single cell": {"n_origins": 1, "n_cells": 1, "last_dev": 1, "n_links": 0},
+        "single diagonal": {
+            "n_cells": 10,
+            "last_dev": 1,
+            "n_links": 0,
+            "n_factors": 0,
+        },
+        "single cell": {
+            "n_origins": 1,
+            "n_cells": 1,
+            "last_dev": 1,
+            "n_links": 0,
+            "n_factors": 0,
+        },
         "gap": {"n_cells": 54, "n_gaps": 1, "n_links": 43},
         "short origin": {"n_cells": 54, "n_short_origins": 1, "n_links": 44},
-        "previous value of zero": {"n_not_positive": 1},
-        "no link into the last lag": {"n_links": 44, "n_missing_factors": 1},
+        "previous value of zero": {"n_from_zero": 1},
+        "excluded link from zero": {"n_links": 44},
+        "negative previous value": {"n_negative": 1},
+        # Its links lead from zero to zero. The last lag has no other link.
+        "origin period of zeros": {"n_factors": 8, "n_missing_factors": 1},
+        # No link into the second lag starts from a positive value.
+        "first lag of zeros": {
+            "n_from_zero": 9,
+            "n_factors": 8,
+            "n_missing_factors": 1,
+        },
+        # There are links, but none of them gives a factor.
+        "triangle of zeros": {"n_factors": 0, "n_missing_factors": 9},
+        "no link into the last lag": {
+            "n_links": 44,
+            "n_factors": 8,
+            "n_missing_factors": 1,
+        },
     }
     for lob, difference in expected.items():
         assert rows[lob] == {**fine, "lob": lob, **difference}
@@ -371,8 +415,15 @@ def test_triangle_summary():
     assert plain.row(0, named=True) == {
         key: value
         for key, value in fine.items()
-        if key not in ("lob", "n_not_positive")
+        if key not in ("lob", "n_negative", "n_from_zero")
     }
+    # Without values, every link counts for a factor.
+    without_values = triangle_summary(df, group_by="lob", weight="w")
+    assert without_values.filter(lob="triangle of zeros")["n_factors"].item() == 9
+    assert without_values.filter(n_factors=0)["lob"].to_list() == [
+        "single cell",
+        "single diagonal",
+    ]
     # The type of the lag is kept.
     small = df.with_columns(pl.col("dev").cast(pl.UInt8))
     assert triangle_summary(small, group_by="lob").schema["last_dev"] == pl.UInt8
@@ -390,21 +441,35 @@ def test_triangle_summary_agrees_with_the_estimator():
     for row in summary.iter_rows(named=True):
         group = df.filter(lob=row["lob"])
         invalid = row["n_duplicates"] + row["n_gaps"] + row["n_short_origins"]
-        if invalid or row["n_links"] == 0 or row["n_not_positive"]:
+        if invalid or row["n_factors"] == 0 or row["n_negative"]:
             with pytest.raises(ValueError):
                 fit(group)
-        elif row["n_missing_factors"]:
-            with pytest.raises(ValueError, match="needs a development factor"):
-                fit(group).predict_ultimate()
+            continue
+        if row["n_from_zero"]:
+            with pytest.warns(UserWarning, match="start from a value of zero"):
+                cl = fit(group)
         else:
-            assert fit(group).predict_ultimate().height == row["n_origins"]
+            cl = fit(group)
+        if row["n_missing_factors"]:
+            with pytest.raises(ValueError, match="needs a development factor"):
+                cl.predict_ultimate()
+        else:
+            assert cl.predict_ultimate().height == row["n_origins"]
 
     # Leave out the groups that `fit` would refuse.
-    counts = ["n_duplicates", "n_gaps", "n_short_origins", "n_not_positive"]
-    good = summary.filter((pl.sum_horizontal(counts) == 0) & (pl.col("n_links") > 0))
-    assert good["lob"].to_list() == ["fine", "no link into the last lag"]
-    cl = fit(df.join(good, on="lob", how="semi"))
-    assert cl.factors_["lob"].n_unique() == 2
+    counts = ["n_duplicates", "n_gaps", "n_short_origins", "n_negative"]
+    good = summary.filter((pl.sum_horizontal(counts) == 0) & (pl.col("n_factors") > 0))
+    assert good["lob"].to_list() == [
+        "excluded link from zero",
+        "fine",
+        "first lag of zeros",
+        "no link into the last lag",
+        "origin period of zeros",
+        "previous value of zero",
+    ]
+    with pytest.warns(UserWarning, match="10 link.s. start from a value of zero"):
+        cl = fit(df.join(good, on="lob", how="semi"))
+    assert cl.factors_["lob"].n_unique() == 6
 
 
 def test_triangle_summary_errors(df):

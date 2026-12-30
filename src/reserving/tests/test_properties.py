@@ -1,5 +1,7 @@
 """Property-based tests: statements that hold for every triangle."""
 
+import warnings
+
 import numpy as np
 import polars as pl
 import pytest
@@ -169,7 +171,7 @@ def test_groups_are_independent(a, b):
 # Triangles of any valid shape
 # ----------------------------------------------------------------------------
 @st.composite
-def ragged_triangles(draw):
+def ragged_triangles(draw, zeros=False):
     """Several triangles of different shape, with weights, in one frame.
 
     Every triangle is valid: its origin periods end on the latest diagonal or
@@ -180,7 +182,9 @@ def ragged_triangles(draw):
       is missing,
     - the first lag and the first origin period differ by group,
     - claims may decrease,
-    - weights are 0 (excluded), 1 or any positive number.
+    - weights are 0 (excluded), 1 or any positive number,
+    - with `zeros`, some origin periods start with cells of zero. Their latest
+      value is positive.
 
     Returns a frame with the columns lob, origin, dev, claims and weight.
     """
@@ -189,6 +193,7 @@ def ragged_triangles(draw):
     # all factors and standard errors. The rest tests what is refused.
     weight = st.sampled_from([*[1.0] * 12, 0.0, 0.0, 0.25, 3.0])
     late_start = st.sampled_from([*[False] * 9, True])
+    starts_with_zeros = st.sampled_from([False, False, zeros])
     rows = []
     for lob in range(draw(st.integers(min_value=1, max_value=2))):
         n_lags = draw(st.integers(min_value=2, max_value=6))
@@ -201,12 +206,21 @@ def ragged_triangles(draw):
             start = 0
             if draw(late_start):
                 start = draw(st.integers(min_value=0, max_value=n_cells - 1))
+            n_zeros = 0
+            if draw(starts_with_zeros):
+                n_zeros = draw(st.integers(min_value=0, max_value=n_cells - start - 1))
             value = draw(st.floats(min_value=1.0, max_value=1e4))
             for j in range(start, n_cells):
-                if j > start:
+                if j > start + n_zeros:
                     value *= draw(ratio)
                 rows.append(
-                    (f"lob {lob}", first_origin + i, first_dev + j, value, draw(weight))
+                    (
+                        f"lob {lob}",
+                        first_origin + i,
+                        first_dev + j,
+                        0.0 if j < start + n_zeros else value,
+                        draw(weight),
+                    )
                 )
     schema = {
         "lob": pl.String,
@@ -226,6 +240,19 @@ def test_any_valid_triangle_against_the_reference(df, alpha):
     Where the reference lacks a factor or a sigma, the estimator refuses
     exactly the predictions that need it.
     """
+    _check_against_the_reference(df, alpha)
+
+
+@settings(max_examples=300, deadline=None)
+@given(df=ragged_triangles(zeros=True), alpha=st.sampled_from([1, 1.5, 2]))
+def test_any_triangle_with_zeros_against_the_reference(df, alpha):
+    """The same with origin periods that start with cumulative values of zero."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "[0-9]+ link.s. start from a value of zero")
+        _check_against_the_reference(df, alpha)
+
+
+def _check_against_the_reference(df, alpha):
     X, y, weight = df.select("lob", "origin", "dev"), df["claims"], df["weight"]
     expected = {
         key[0]: reference_chain_ladder(group.drop("lob").rows(), alpha)
@@ -234,7 +261,7 @@ def test_any_valid_triangle_against_the_reference(df, alpha):
     summary = triangle_summary(df, group_by="lob", value="claims", weight="weight")
     cl = ChainLadder(group_by="lob", alpha=alpha)
     without_factor = sorted(k for k, ref in expected.items() if not ref["factors"])
-    assert summary.filter(n_links=0)["lob"].to_list() == without_factor
+    assert summary.filter(n_factors=0)["lob"].to_list() == without_factor
     if without_factor:
         with pytest.raises(ValueError, match="No development factor can be estimated"):
             cl.fit(X, y, sample_weight=weight)

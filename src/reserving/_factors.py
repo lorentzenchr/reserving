@@ -11,6 +11,22 @@ Chain ladder is the special case where the exposure is the previous cumulative
 value, with development factor f = 1 + rate. The functions in this module only
 know exposures, so that estimators with other exposures can reuse them.
 
+An exposure of zero has no ratio increment / exposure. A link with an exposure
+and an increment of zero carries no information and is not used. A link *from
+zero* has an exposure of exactly zero and another increment:
+
+- Rate: the link contributes the limit of an exposure that tends to zero. Its
+  term in the numerator is weight * exposure^(alpha - 1) * increment. So it
+  enters the rate with its increment for alpha = 1, has no influence for
+  alpha > 1 and leaves no finite rate for alpha < 1.
+- Sigma: its term is weight * exposure^(alpha - 2) * increment^2. This is a
+  rule, not a limit: the link enters sigma only for alpha = 2, the only case
+  in which the variance of the model is positive and finite at an exposure of
+  zero. For alpha < 2 the variance is zero there and the term is infinite, for
+  alpha > 2 the variance is infinite.
+
+See `estimate_rates` and `check_exposure`.
+
 All functions work on a frame of links with the columns
 
 - the key columns of the cell the link leads to,
@@ -55,25 +71,101 @@ def build_links(cells: pl.DataFrame, keys: Keys) -> pl.DataFrame:
     )
 
 
-def check_exposure(links: pl.DataFrame, keys: Keys, *, what: str) -> None:
-    """Raise if a link with positive weight has a non-positive exposure."""
-    invalid = links.filter((pl.col("weight") > 0) & (pl.col("exposure") <= 0))
-    if invalid.height > 0:
+def _has_positive_exposure() -> pl.Expr:
+    """Links that are used and have a positive exposure."""
+    return (pl.col("weight") > 0) & (pl.col("exposure") > 0)
+
+
+def _has_negative_exposure() -> pl.Expr:
+    """Links with positive weight and a negative exposure."""
+    return (pl.col("weight") > 0) & (pl.col("exposure") < 0)
+
+
+def _is_from_zero() -> pl.Expr:
+    """Links that are used and lead from an exposure of zero to an increment."""
+    return (
+        (pl.col("weight") > 0) & (pl.col("exposure") == 0) & (pl.col("increment") != 0)
+    )
+
+
+def _is_unusable(alpha: float) -> pl.Expr:
+    """Links with positive weight from which no rate can be estimated.
+
+    `check_exposure` raises for exactly these links.
+    """
+    if alpha < 1:
+        return _has_negative_exposure() | _is_from_zero()
+    return _has_negative_exposure()
+
+
+def exclude_unusable_links(
+    links: pl.DataFrame, given: pl.DataFrame, keys: Keys, *, alpha: float
+) -> pl.DataFrame:
+    """Set the weight of unusable links to zero where the rate is given.
+
+    `given` has one row per group and development lag whose rate does not come
+    from the estimation. The links into such a lag are not needed, so a link
+    that `check_exposure` would refuse is left out instead.
+    """
+    given = given.select(*keys.lag, _given=pl.lit(value=True))
+    return (
+        links.join(given, on=keys.lag, how="left", maintain_order="left")
+        .with_columns(
+            weight=pl.when(_is_unusable(alpha) & pl.col("_given").is_not_null())
+            .then(0.0)
+            .otherwise("weight")
+        )
+        .drop("_given")
+    )
+
+
+def check_exposure(links: pl.DataFrame, keys: Keys, *, alpha: float, what: str) -> None:
+    """Raise if a rate cannot be estimated from a link with positive weight.
+
+    This is the case for a negative exposure, and for a link from zero if
+    alpha < 1, see the docstring of the module.
+    """
+    unusable = links.filter(_is_unusable(alpha)).select(
+        *keys.cell, "exposure", "increment", "weight"
+    )
+    negative = unusable.filter(pl.col("exposure") < 0)
+    if negative.height > 0:
         msg = (
-            f"{what} must be positive for every link with positive weight. "
-            "Otherwise the link ratio or its variance is not defined:"
-            f"{describe_rows(invalid.select(*keys.cell, 'exposure', 'weight'))}\n"
-            "A sample_weight of 0 on these cells excludes the links. Note that "
-            "this biases the factor of the lag: the claims that follow a value of "
-            "zero are left out of the estimation, but they will occur again. "
-            "Alternatives are longer origin periods, fewer groups, or a later "
-            "first development lag."
+            f"{what} must not be negative for a link with positive weight. "
+            "Neither the link ratio nor its variance is meaningful then:"
+            f"{describe_rows(negative)}\n"
+            "A sample_weight of 0 on these cells excludes the links."
+        )
+        raise ValueError(msg)
+    if unusable.height > 0:
+        msg = (
+            f"{what} is zero for links with positive weight that lead to a "
+            f"value that is not zero. With alpha={alpha!r}, i.e. below 1, their "
+            "infinite link ratios leave no finite development factor:"
+            f"{describe_rows(unusable)}\n"
+            "With alpha=1, such a link enters the factor through the sums of "
+            "the claims. Otherwise give the factor of the lag with the "
+            "parameter factors, or exclude the links with a sample_weight of 0 "
+            "on these cells. Note that excluding them leaves the claims that "
+            "follow a value of zero out of the estimation, but they will occur "
+            "again."
         )
         raise ValueError(msg)
 
 
+def links_from_zero(links: pl.DataFrame, keys: Keys) -> pl.DataFrame:
+    """The links from zero, with the key columns of the cells they lead to."""
+    return links.filter(_is_from_zero()).select(keys.cell).sort(keys.cell)
+
+
 def estimate_rates(links: pl.DataFrame, keys: Keys, *, alpha: float) -> pl.DataFrame:
     """Estimate rate, sigma and standard error per development lag.
+
+    The links must have passed `check_exposure`. A link from zero enters the
+    rate and sigma as described in the docstring of the module. The residuals
+    of sigma are those against the estimated rate, also if a link from zero
+    has moved it away from the weighted mean of the other links. sigma^2 is
+    the sum of the squared residuals divided by their number minus 1.
 
     Returns
     -------
@@ -81,34 +173,52 @@ def estimate_rates(links: pl.DataFrame, keys: Keys, *, alpha: float) -> pl.DataF
         One row per group and development lag that is the target of at least
         one link, sorted by group and lag, with the columns
 
-        - `n_links`: number of links with positive weight,
+        - `n_links`: number of links that enter the rate or sigma: those with
+          positive weight and positive exposure, and for alpha = 1 and
+          alpha = 2 the links from zero,
         - `volume`: sum of weight * exposure^alpha,
-        - `rate`: weighted mean of increment / exposure, null if `n_links` is 0,
+        - `rate`: weighted mean of increment / exposure, null without a link
+          with positive exposure,
         - `sigma`: estimate of sigma, null where it cannot be estimated,
         - `se`: standard error of `rate`.
     """
-    active = pl.col("weight") > 0
+    positive, from_zero = _has_positive_exposure(), _is_from_zero()
     links = links.with_columns(
-        _ratio=pl.when(active).then(pl.col("increment") / pl.col("exposure")),
-        _volume=pl.when(active)
+        _ratio=pl.when(positive).then(pl.col("increment") / pl.col("exposure")),
+        _volume=pl.when(positive)
         .then(pl.col("weight") * pl.col("exposure").pow(alpha))
         .otherwise(0.0),
+        # Weighted increment of the links from zero, zero for all others.
+        _jump=pl.when(from_zero)
+        .then(pl.col("weight") * pl.col("increment"))
+        .otherwise(0.0),
     )
-    rate = (pl.col("_volume") * pl.col("_ratio")).sum() / pl.col("_volume").sum()
+    # What the links from zero add to the sums, see the docstring of the module.
+    in_rate = positive | from_zero if alpha == 1 else positive
+    in_sigma = positive | from_zero if alpha == 2 else positive
+    numerator = (pl.col("_volume") * pl.col("_ratio")).sum()
+    if alpha == 1:
+        numerator += pl.col("_jump").sum()
+    rate = numerator / pl.col("_volume").sum()
     squared_error = (pl.col("_volume") * (pl.col("_ratio") - rate) ** 2).sum()
+    if alpha == 2:
+        squared_error += (pl.col("_jump") * pl.col("increment")).sum()
     rates = (
         links.group_by(keys.lag)
         .agg(
-            n_links=active.sum().cast(pl.Int64),
+            n_links=(in_rate | in_sigma).sum().cast(pl.Int64),
+            _n_positive=positive.sum(),
+            # Number of links whose residual enters sigma.
+            _n_sigma=in_sigma.sum().cast(pl.Int64),
             volume=pl.col("_volume").sum(),
             rate=rate,
             _squared_error=squared_error,
         )
         .sort(keys.lag)
         .with_columns(
-            rate=pl.when(pl.col("n_links") > 0).then("rate"),
-            sigma2=pl.when(pl.col("n_links") > 1).then(
-                pl.col("_squared_error") / (pl.col("n_links") - 1)
+            rate=pl.when(pl.col("_n_positive") > 0).then("rate"),
+            sigma2=pl.when((pl.col("_n_positive") > 0) & (pl.col("_n_sigma") > 1)).then(
+                pl.col("_squared_error") / (pl.col("_n_sigma") - 1)
             ),
         )
     )
@@ -147,8 +257,8 @@ def check_finite(rates: pl.DataFrame, keys: Keys, *, alpha: float) -> None:
 def _extrapolate_sigma2(rates: pl.DataFrame, keys: Keys) -> pl.DataFrame:
     """Fill sigma^2 of lags with a single link by the rule of Mack (1993).
 
-    With one link, sigma cannot be estimated. Mack (1993), p. 217, extrapolates
-    from the two preceding lags k-1 and k-2:
+    With one link in sigma (`_n_sigma`), sigma cannot be estimated. Mack (1993),
+    p. 217, extrapolates from the two preceding lags k-1 and k-2:
 
         sigma2_k = min(sigma2_{k-1}^2 / sigma2_{k-2}, sigma2_{k-2}, sigma2_{k-1})
 
@@ -174,7 +284,8 @@ def _extrapolate_sigma2(rates: pl.DataFrame, keys: Keys) -> pl.DataFrame:
     )
     fillable = (
         pl.col("sigma2").is_null()
-        & (pl.col("n_links") == 1)
+        & (pl.col("_n_sigma") == 1)
+        & (pl.col("_n_positive") > 0)
         & one_before.is_not_null()
         & two_before.is_not_null()
     )
@@ -196,7 +307,9 @@ def standardised_residuals(
 
         (increment / exposure - rate) * sqrt(weight * exposure^alpha) / sigma.
 
-    It is null for excluded links and where sigma is null or zero.
+    It is null for the links that do not enter sigma, see `estimate_rates`, and
+    where sigma is null or zero. For alpha = 2, the residual of a link from
+    zero is increment * sqrt(weight) / sigma.
     """
     joined = links.join(
         rates.select(*keys.lag, "rate", "sigma"),
@@ -210,5 +323,11 @@ def standardised_residuals(
         * volume.sqrt()
         / pl.col("sigma")
     )
-    usable = (pl.col("weight") > 0) & (pl.col("sigma") > 0)
-    return joined.select(residual=pl.when(usable).then(residual))["residual"]
+    jump = pl.col("increment") * pl.col("weight").sqrt() / pl.col("sigma")
+    has_sigma = pl.col("sigma") > 0
+    return joined.select(
+        residual=pl.when(_has_positive_exposure() & has_sigma)
+        .then(residual)
+        .when(_is_from_zero() & has_sigma & (alpha == 2))
+        .then(jump)
+    )["residual"]

@@ -16,6 +16,8 @@ from reserving._factors import (
     check_exposure,
     check_finite,
     estimate_rates,
+    exclude_unusable_links,
+    links_from_zero,
     restrict_to_last_diagonals,
     standardised_residuals,
 )
@@ -24,6 +26,7 @@ from reserving._pattern import (
     apply_overrides,
     apply_smoother,
     check_no_second_tail,
+    check_overrides,
 )
 from reserving._projection import Projection, project
 from reserving._smoothing import Smoother
@@ -58,6 +61,9 @@ class ChainLadder(BaseDevelopmentEstimator):
     Note that the factor $f_j$ develops lag $j-1$ *to* lag
     $j$. Everything on a row of the data refers to the step into that
     cell.
+
+    Cumulative claims of zero are allowed, see the Notes for what a link
+    that starts from zero contributes.
 
     Parameters
     ----------
@@ -111,12 +117,15 @@ class ChainLadder(BaseDevelopmentEstimator):
         the columns
 
         - the group columns and the lag column,
-        - `n_links`: number of links with positive weight,
+        - `n_links`: number of links that enter the factor or `sigma`: those
+          with positive weight that start from a positive value, and for
+          `alpha` of 1 or 2 those from zero to another value, see the Notes,
         - `volume`: $\sum_i w_{i,j} C_{i,j-1}^{\alpha}$,
         - `f_raw`: estimated factor,
         - `f_smooth`: smoothed factor, null if not smoothed,
         - `f`: final factor used for prediction,
-        - `sigma`: estimate of $\sigma_j$,
+        - `sigma`: estimate of $\sigma_j$, from the links with a residual in
+          `links_`,
         - `se`: standard error of the factor,
         - `source`: where `f` comes from, one of "estimated", "smoothed",
           "override", "tail".
@@ -132,11 +141,16 @@ class ChainLadder(BaseDevelopmentEstimator):
         key columns and
 
         - `previous`: cumulative value of the previous lag,
-        - `link_ratio`: value divided by `previous`,
-        - `weight`: weight of the link in the estimation, after `last_n`,
+        - `link_ratio`: value divided by `previous`, null if `previous` is zero,
+        - `weight`: weight of the link in the estimation, after `last_n`. It
+          is zero for a link that cannot be used and leads into a lag with a
+          given factor, see the Notes,
         - `residual`: standardised residual
           $(F_{i,j} - \hat f_j) \sqrt{w_{i,j} C_{i,j-1}^{\alpha}} /
-          \hat\sigma_j$ with respect to the estimated factor `f_raw`.
+          \hat\sigma_j$ with respect to the estimated factor `f_raw`. It is
+          null for a link that does not enter $\hat\sigma_j$. For
+          $\alpha = 2$, the residual of a link from zero to another value is
+          $C_{i,j} \sqrt{w_{i,j}} / \hat\sigma_j$.
     cells_ : polars.DataFrame
         The training cells with the key columns and `value`.
     latest_ : polars.DataFrame
@@ -155,8 +169,8 @@ class ChainLadder(BaseDevelopmentEstimator):
     $\hat f_j$ for every lag. Where the data cannot provide them, the
     following holds:
 
-    - For a lag with a single link, $\sigma_j$ is extrapolated from the two
-      preceding lags by the rule of Mack (1993).
+    - For a lag with a single link in $\hat\sigma_j$, it is extrapolated
+      from the two preceding lags by the rule of Mack (1993).
     - A smoothed factor keeps `sigma` and `se` of the estimated factor. This is
       an approximation.
     - For a factor given by `factors` and for the tail, they have to be
@@ -168,6 +182,42 @@ class ChainLadder(BaseDevelopmentEstimator):
     - `sigma` and `se` of another estimator, i.e. `factors=other.factors_`, are
       only meaningful if the other data has the same unit, e.g. the same
       currency, and the same `alpha`. The package cannot check this.
+
+    A link that starts from a cumulative value of exactly zero has no link
+    ratio. To the factor it contributes the limit of a previous value that
+    tends to zero, in which it adds $w_{i,j} C_{i,j-1}^{\alpha - 1} C_{i,j}$ to
+    the numerator of $\hat f_j$, see Richman and Wüthrich (2026) for
+    $\alpha = 1$. $\hat\sigma_j$ has no finite limit for $\alpha < 2$ and
+    follows a rule instead:
+
+    - A link from zero to zero carries no information and is not used.
+    - With $\alpha = 1$, a link from zero to another value enters the factor,
+      which stays the sum of the claims of lag $j$ divided by the sum of lag
+      $j-1$. It does not enter $\hat\sigma_j$, because the variance of the
+      model is zero at a previous value of zero. $\hat\sigma_j$ is estimated
+      from the other links, with their residuals against $\hat f_j$. The
+      standard errors that need this factor do not reflect claims that emerge
+      from zero and may be too low.
+    - With $\alpha > 1$, such a link has no influence on the factor, as if it
+      were excluded: the claims that follow a zero are not in the factor. It
+      enters $\hat\sigma_j$ only for $\alpha = 2$, where the variance of the
+      model does not depend on the previous value, with the residual
+      $C_{i,j} \sqrt{w_{i,j}} / \hat\sigma_j$.
+    - With $\alpha < 1$, its link ratio is infinite and leaves no finite
+      factor. `fit` raises.
+
+    `fit` warns in the second and the third case. Further:
+
+    - $\alpha$ has to be exactly 1 for a link from zero to enter the factor.
+    - Only a value of exactly zero is treated this way. A tiny positive value,
+      e.g. the rounding error of a cumulative sum, starts a regular link with
+      a huge link ratio, which inflates $\hat\sigma_j$.
+    - A lag without a link that starts from a positive value has no factor.
+    - If the factor of a lag is given by `factors`, `fit` neither raises nor
+      warns for the links into this lag. A link that cannot be used, also one
+      that starts from a negative value, is left out of the estimate `f_raw`.
+    - A latest value of zero is a different matter: chain ladder develops it
+      by multiplication, so the ultimate is zero as well.
 
     The standard errors are those of Mack: the root of the mean squared error
     of prediction of the ultimate, over the whole remaining development. They
@@ -183,6 +233,9 @@ class ChainLadder(BaseDevelopmentEstimator):
     Mack, T. (1999). The standard error of chain ladder reserve estimates:
     recursive calculation and inclusion of a tail factor. ASTIN Bulletin 29(2),
     361-366.
+
+    Richman, R., Wüthrich, M. V. (2026). One-shot individual claims reserving.
+    arXiv:2603.11660.
 
     Examples
     --------
@@ -274,16 +327,20 @@ class ChainLadder(BaseDevelopmentEstimator):
         ------
         ValueError
             If `X` is not a valid triangle, see
-            [`validate_triangle`][reserving.validate_triangle], or if a link
-            with positive weight starts from a value that is not positive.
+            [`validate_triangle`][reserving.validate_triangle]. Also if a link
+            with positive weight starts from a negative value or, for
+            `alpha < 1`, leads from zero to a value that is not zero, unless
+            the factor of its lag is given by `factors`.
 
         Warns
         -----
         UserWarning
-            If the latest observed value of an origin period with future cells
-            is not positive. Its ultimate is then zero or negative, and its
-            standard error is NaN. Also if the smoother replaces factors that
-            it could not use, see
+            If a link with positive weight leads from zero to a value that
+            is not zero, for `alpha >= 1` and a lag whose factor is not given
+            by `factors`, see the Notes of the class. If the latest observed
+            value of an origin period with future cells is not positive. Its
+            ultimate is then zero or negative, and its standard error is NaN.
+            Also if the smoother replaces factors that it could not use, see
             [`ExponentialDecay`][reserving.ExponentialDecay].
         """
         keys = self._keys()
@@ -294,12 +351,21 @@ class ChainLadder(BaseDevelopmentEstimator):
                 cells, keys, last_n=self.last_n, origin_length=self.origin_length
             )
 
+        overrides = None
+        if self.factors is not None:
+            overrides = check_overrides(self.factors, keys, cells)
+            if tail is not None:
+                check_no_second_tail(self.factors)
+
         # Chain ladder: the exposure of a link is the previous cumulative value.
         links = build_links(cells, keys).with_columns(
             exposure=pl.col("previous"),
             increment=pl.col("value") - pl.col("previous"),
         )
-        check_exposure(links, keys, what="The previous cumulative value")
+        if overrides is not None:
+            # The estimate of a lag with a given factor is not needed.
+            links = exclude_unusable_links(links, overrides, keys, alpha=alpha)
+        check_exposure(links, keys, alpha=alpha, what="The previous cumulative value")
         rates = estimate_rates(links, keys, alpha=alpha)
         check_finite(rates, keys, alpha=alpha)
 
@@ -323,11 +389,9 @@ class ChainLadder(BaseDevelopmentEstimator):
                 cells=cells,
                 origin_length=self.origin_length,
             )
-        if self.factors is not None:
-            factors = apply_overrides(factors, self.factors, keys, cells)
+        if overrides is not None:
+            factors = apply_overrides(factors, overrides, keys)
         if tail is not None:
-            if self.factors is not None:
-                check_no_second_tail(self.factors)
             factors = append_tail(factors, tail, keys, cells)
         self._check_any_factor(factors, cells)
 
@@ -336,11 +400,14 @@ class ChainLadder(BaseDevelopmentEstimator):
         self.links_ = links.select(
             *keys.cell,
             "previous",
-            link_ratio=pl.col("value") / pl.col("previous"),
+            link_ratio=pl.when(pl.col("previous") != 0).then(
+                pl.col("value") / pl.col("previous")
+            ),
             weight="weight",
             residual=standardised_residuals(links, rates, keys, alpha=alpha),
         )
         self._store_cells(cells)
+        self._warn_if_links_start_from_zero(links, rates, overrides, alpha)
         self._warn_if_latest_is_not_positive()
         return self
 
@@ -402,10 +469,62 @@ class ChainLadder(BaseDevelopmentEstimator):
             where = "."
         msg = (
             "No development factor can be estimated, because there is no link "
-            "with positive weight, i.e. no origin period with two consecutive "
-            f"cells that are used{where}"
+            f"with positive weight that starts from a positive value{where}"
         )
         raise ValueError(msg)
+
+    def _warn_if_links_start_from_zero(
+        self,
+        links: pl.DataFrame,
+        rates: pl.DataFrame,
+        overrides: pl.DataFrame | None,
+        alpha: float,
+    ) -> None:
+        """Warn about links that lead from zero to a value that is not zero.
+
+        Such a link has no link ratio. What it contributes instead depends on
+        alpha, see the Notes of the class. Lags with a given factor are left
+        out, because their estimate is not used.
+        """
+        keys = self._keys()
+        from_zero = links_from_zero(links, keys)
+        if overrides is not None:
+            from_zero = from_zero.join(overrides, on=keys.lag, how="anti")
+        if from_zero.height == 0:
+            return
+        if alpha == 1:
+            effect = (
+                "It enters the development factor of its lag through the sums of "
+                "the claims, but not sigma: the standard errors that need this "
+                "factor do not reflect claims that emerge from zero and may be "
+                "too low."
+            )
+        else:
+            effect = (
+                f"With alpha={alpha!r}, i.e. above 1, it has no influence on the "
+                "development factor of its lag: the claims that follow a value "
+                "of zero are not in the factor. alpha=1 includes them."
+            )
+            if alpha == 2:
+                effect += " The link enters sigma with its value as residual."
+        msg = (
+            f"{from_zero.height} link(s) start from a value of zero and lead to a "
+            f"value that is not zero. Such a link has no link ratio. {effect}"
+            f"{describe_rows(from_zero)}"
+        )
+        without_factor = (
+            rates.filter(pl.col("rate").is_null())
+            .select(keys.lag)
+            .join(from_zero, on=keys.lag, how="semi")
+        )
+        if without_factor.height > 0:
+            msg += (
+                "\nThis does not hold for the following lags. They have no "
+                "factor, because none of their links starts from a positive "
+                "value. Give it with the parameter factors:"
+                f"{describe_rows(without_factor)}"
+            )
+        warnings.warn(msg, UserWarning, stacklevel=3)
 
     def _warn_if_latest_is_not_positive(self) -> None:
         """Warn about origin periods that are developed from zero or below.
