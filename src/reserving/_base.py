@@ -44,7 +44,8 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
 
     Attributes set by `_store_cells` in `fit`:
 
-    - `cells_`: the training cells with the key columns and `value`,
+    - `cells_`: the training cells with the key columns and `value`, in
+      Float64 or, for a decimal `y`, in the dtype of `y`,
     - `latest_`: the latest observed cell per origin period with the columns
       `latest_dev` and `latest`.
     """
@@ -112,10 +113,18 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         )
         return cells.sort(keys.cell)
 
-    def _store_cells(self, cells: pl.DataFrame) -> None:
-        """Store the training cells and the latest cell of every origin period."""
+    def _store_cells(self, cells: pl.DataFrame, X: pl.DataFrame, y: ArrayLike) -> None:
+        """Store the training cells and the latest cell of every origin period.
+
+        The values are stored as the estimation uses them, in Float64. A
+        decimal `y` is stored as it is given instead: it is exact, and so are
+        the sums of its latest values.
+        """
         keys = self._keys()
         self.cells_ = cells.select(*keys.cell, "value")
+        if isinstance(y, pl.Series) and y.dtype.is_decimal():
+            exact = X.select(keys.cell).with_columns(value=y)
+            self.cells_ = join(self.cells_.drop("value"), exact, on=keys.cell)
         self.latest_ = (
             self.cells_.sort(keys.cell)
             .group_by(keys.series, maintain_order=True)
@@ -267,9 +276,9 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         keys = self._keys()
         projection = self._project(return_std=return_std).cells
         check_complete(projection, keys, return_std=return_std)
-        observed = self.cells_.select(*keys.cell, cumulative="value").with_columns(
-            observed=pl.lit(value=True)
-        )
+        observed = self.cells_.select(
+            *keys.cell, cumulative=pl.col("value").cast(pl.Float64)
+        ).with_columns(observed=pl.lit(value=True))
         if return_std:
             observed = observed.with_columns(pl.lit(0.0).alias(c) for c in STD_COLUMNS)
         future = projection.with_columns(observed=pl.lit(value=False))
@@ -314,7 +323,7 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
 
             - the group columns and, unless `total`, the origin column,
             - `latest_dev`: latest observed development lag, unless `total`,
-            - `latest`: latest observed cumulative claims,
+            - `latest`: latest observed cumulative claims, as in `latest_`,
             - `ultimate`: predicted ultimate claims,
             - `reserve`: `ultimate` minus `latest`,
             - `std`: standard error of prediction, only if `return_std` is True.

@@ -992,6 +992,12 @@ in one polars query for all groups. All output frames carry the group columns.
   2.2e-14 for Float64 and 1.2e-5 for Float32. Integer and decimal dtypes are
   exact, so there only zero is zero. The limit is relative, so the unit of the
   data does not matter, and it is no parameter;
+- the dtype of `y`: the estimation runs in Float64, whatever the dtype. A
+  decimal `y` is exact and stays as it is in `cells_` and `latest_`, and so in
+  the column `latest` of `predict_ultimate`: the observed claims and their
+  totals agree with the ledger. Predicted values are Float64. Float32 is
+  converted and discouraged in the documentation: it has no advantage for
+  data as small as a triangle;
 - a lag without any link with positive weight that starts from a positive
   value: no factor, and an error when a
   prediction needs it. The end of development is the later of the last observed

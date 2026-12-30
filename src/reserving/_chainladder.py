@@ -152,10 +152,13 @@ class ChainLadder(BaseDevelopmentEstimator):
           $\alpha = 2$, the residual of a link from zero to another value is
           $C_{i,j} \sqrt{w_{i,j}} / \hat\sigma_j$.
     cells_ : polars.DataFrame
-        The training cells with the key columns and `value`.
+        The training cells with the key columns and `value`. The values are
+        Float64 as the estimation uses them. If `y` has a decimal dtype, they
+        are `y` as it is given.
     latest_ : polars.DataFrame
         The latest observed cell of every origin period, with the columns
-        `latest_dev` and `latest`.
+        `latest_dev` and `latest`, the latter with the dtype of `value` in
+        `cells_`.
 
     See Also
     --------
@@ -221,7 +224,7 @@ class ChainLadder(BaseDevelopmentEstimator):
       Float32. Integer and decimal dtypes have no rounding errors, so there
       only zero is zero. `cells_` shows the values as they are used. The limit
       of Float32 can reach real, small amounts. Do not use this dtype for
-      claims.
+      claims, but Decimal or Float64.
     - A lag without a link that starts from a positive value has no factor.
     - If the factor of a lag is given by `factors`, `fit` neither raises nor
       warns for the links into this lag. A link that cannot be used, also one
@@ -316,10 +319,11 @@ class ChainLadder(BaseDevelopmentEstimator):
             Triangle in long format: one row per observed cell with the columns
             named by `origin`, `dev` and `group_by`. Other columns are ignored.
         y : array-like of shape (n_rows,)
-            Cumulative claims of the cells. They are converted to Float64. A
-            floating point value that is a rounding error of zero counts as
-            zero, see the Notes of the class. Do not compute them in Float32,
-            which resolves 7 digits only.
+            Cumulative claims of the cells. The estimation converts them to
+            Float64. A floating point value that is a rounding error of zero
+            counts as zero, see the Notes of the class. Use a decimal dtype,
+            which is exact and is kept in `cells_` and `latest_`, or Float64.
+            Do not compute them in Float32, which resolves 7 digits only.
         sample_weight : array-like of shape (n_rows,) or None, default=None
             Weight of the link that leads into the cell, i.e. of its link ratio.
             A weight of 0 excludes the link ratio from the estimation of the
@@ -423,7 +427,7 @@ class ChainLadder(BaseDevelopmentEstimator):
             weight="weight",
             residual=standardised_residuals(links, rates, keys, alpha=alpha),
         )
-        self._store_cells(cells)
+        self._store_cells(cells, X, y)
         self._warn_if_links_start_from_zero(links, rates, overrides, alpha)
         self._warn_if_latest_is_not_positive()
         return self

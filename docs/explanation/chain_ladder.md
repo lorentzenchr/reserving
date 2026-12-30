@@ -95,8 +95,8 @@ for $\alpha < 2$ and follows a rule instead:
   absolute value is at most 100 times the machine epsilon of its dtype,
   relative to the largest absolute value of its triangle. This is 2.2e-14 for
   Float64, far below any real amount, and 1.2e-5 for Float32, which is one
-  reason not to use that dtype. Integer and decimal dtypes have no rounding
-  errors, so there only zero is zero. For `alpha`, there is no such tolerance: only an `alpha` of
+  reason to use Decimal or Float64 instead. Integer and decimal dtypes have no
+  rounding errors, so there only zero is zero. For `alpha`, there is no such tolerance: only an `alpha` of
   exactly 1 lets a link from zero enter the factor.
 - **A lag without a link that starts from a positive value has no factor**, as
   a lag without links. It can be given by `factors`.

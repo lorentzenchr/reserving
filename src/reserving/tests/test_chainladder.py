@@ -854,6 +854,63 @@ def test_rounding_error_of_zero_depends_on_the_input(raa):
     assert factors[("b",)]["n_links"].to_list() == factors[("c",)]["n_links"].to_list()
 
 
+def test_decimal_y_keeps_its_dtype(raa):
+    """The observed claims stay exact, the estimation runs in Float64."""
+    X, y = raa
+    # Amounts in cents, and rows in another order than the stored cells.
+    df = X.with_columns(claims=(y + 0.1).round(2)).sample(fraction=1, seed=1)
+    dtype = pl.Decimal(38, 2)
+    exact = df["claims"].cast(dtype)
+    cl = ChainLadder().fit(df.drop("claims"), exact)
+    reference = ChainLadder().fit(*xy(df))
+
+    assert cl.cells_.schema["value"] == cl.latest_.schema["latest"] == dtype
+    assert_frame_equal(
+        cl.cells_,
+        df.sort("origin", "dev")
+        .select("origin", "dev", value=exact.name)
+        .cast({"value": dtype}),
+    )
+    as_float = pl.col(pl.Decimal).cast(pl.Float64)
+    assert_frame_equal(cl.cells_.with_columns(as_float), reference.cells_)
+    assert_frame_equal(cl.latest_.with_columns(as_float), reference.latest_)
+    assert_frame_equal(cl.factors_, reference.factors_)
+    assert_frame_equal(cl.links_, reference.links_)
+
+    # Observed claims are exact, predictions are Float64.
+    ultimate = cl.predict_ultimate(return_std=True)
+    assert ultimate.schema["latest"] == dtype
+    assert set(ultimate.drop("origin", "latest_dev", "latest").dtypes) == {pl.Float64}
+    assert_frame_equal(
+        ultimate.with_columns(as_float), reference.predict_ultimate(return_std=True)
+    )
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert total["latest"].item() == sum(cl.latest_["latest"].to_list())
+    assert_frame_equal(
+        total.with_columns(as_float),
+        reference.predict_ultimate(total=True, return_std=True),
+        rel_tol=RTOL,
+    )
+    assert_frame_equal(
+        cl.predict_development(return_std=True),
+        reference.predict_development(return_std=True),
+    )
+    assert_frame_equal(cl.predict_cashflow(), reference.predict_cashflow())
+    predicted = cl.predict(X)
+    assert predicted.dtype == np.float64
+    assert_allclose(predicted, reference.predict(X), rtol=RTOL)
+
+    # Every other dtype is stored as the estimation uses it.
+    for other in (pl.Float32, pl.Int64):
+        cl = ChainLadder().fit(X, y.cast(other))
+        assert cl.cells_.schema["value"] == cl.latest_.schema["latest"] == pl.Float64
+    # A latest value of zero is reported as it is.
+    is_cell = (pl.col("origin") == 1990) & (pl.col("dev") == 1)
+    claims = X.select(y=pl.when(is_cell).then(0.0).otherwise(y).cast(dtype))["y"]
+    with pytest.warns(UserWarning, match=r"'latest': Decimal\('0.00'\)"):
+        ChainLadder().fit(X, claims)
+
+
 @pytest.mark.parametrize("alpha", [1.5, 2, 3])
 def test_link_from_zero_has_no_influence_for_alpha_above_one(raa, alpha):
     X, y = raa

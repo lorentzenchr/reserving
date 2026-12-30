@@ -100,8 +100,8 @@ print(zero.factors_.filter(pl.col("dev") == 2).select("dev", "n_links", "f", "si
   left over by a sum of amounts that cancel, is treated like a value of zero.
   The limit is 100 times the machine epsilon of the dtype, relative to the
   largest value of the triangle. With an integer or decimal dtype, only zero is
-  zero. This is one reason
-  [not to use Float32](triangles.md#the-rules-for-a-valid-triangle).
+  zero. This is one reason to use
+  [Decimal or Float64, not Float32](triangles.md#the-rules-for-a-valid-triangle).
 - **A link from zero to zero is not used.** An origin period without claims
   changes nothing.
 - **A lag whose links all start from zero has no factor.** It has to be
