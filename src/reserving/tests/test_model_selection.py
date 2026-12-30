@@ -1,14 +1,18 @@
 import pickle
+import warnings
 
 import numpy as np
 import polars as pl
 import pytest
 import sklearn
 from numpy.testing import assert_allclose, assert_array_equal
+from polars.testing import assert_frame_equal
 from sklearn.compose import TransformedTargetRegressor
+from sklearn.exceptions import FitFailedWarning
 from sklearn.metrics import (
     mean_absolute_error,
     mean_absolute_percentage_error,
+    mean_gamma_deviance,
     mean_squared_error,
     r2_score,
 )
@@ -281,6 +285,103 @@ def test_test_cells_of_ragged_triangles_can_be_predicted(seed, diagonals):
             assert np.intersect1d(train, test).size == 0
     # Guard against a test that tests nothing.
     assert n_splits > 0 or df.height < 12
+
+
+def _with_zeros(df: pl.DataFrame, rng: np.random.Generator) -> pl.DataFrame:
+    """Set the first cells of some origin periods to zero, or almost zero."""
+    df = df.sort("lob", "origin", "dev").with_columns(
+        _draw=pl.Series(rng.integers(-9, 4, size=df.height)),
+        _zero=pl.Series(rng.choice([0.0, 1e-17, -1e-17], size=df.height)),
+    )
+    # The same number of zeros for all cells of an origin period.
+    n_zeros = pl.col("_draw").first().over("lob", "origin")
+    index = pl.int_range(pl.len()).over("lob", "origin")
+    return df.with_columns(
+        claims=pl.when(index < n_zeros).then("_zero").otherwise("claims")
+    ).drop("_draw", "_zero")
+
+
+@pytest.mark.parametrize("diagonals", ["calendar", "group"])
+def test_test_cells_of_triangles_with_zeros_can_be_developed(diagonals):
+    """With the values, no test cell is developed from zero or lacks a factor."""
+    n_splits, n_left_out = 0, 0
+    for seed in range(40):
+        rng = np.random.default_rng(seed)
+        df = _with_zeros(_ragged_triangles(rng), rng)
+        X, y = df.drop("claims"), df["claims"]
+        for params in ({"n_splits": 1}, {"n_splits": 2, "test_size": 2}):
+            cv = DiagonalSplit(**params, group_by="lob", diagonals=diagonals)
+            try:
+                splits = list(cv.split(X, y))
+            except ValueError as error:
+                assert "has an empty training or test set" in str(error)
+                continue
+            without_values = list(cv.split(X))
+            for (train, test), (_, larger) in zip(splits, without_values, strict=True):
+                n_splits += 1
+                n_left_out += len(larger) - len(test)
+                assert np.isin(test, larger).all()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    cl = ChainLadder(group_by="lob").fit(X[train], y[train])
+                predicted = cl.predict(X[test])
+                assert np.isfinite(predicted).all()
+                assert (predicted > 0).all()
+    # Guard against a test that tests nothing.
+    assert n_splits > 40
+    assert n_left_out > 40
+
+
+def test_diagonal_split_leaves_out_origin_periods_at_zero(raa):
+    """Chain ladder predicts zero for them, whatever its parameters."""
+    X, y = raa
+    is_cell = (pl.col("origin") == 1988) & (pl.col("dev") == 1)
+    cv = DiagonalSplit(n_splits=3)
+    without_values = list(cv.split(X))
+    assert [len(test) for _, test in without_values] == [6, 7, 8]
+    assert [len(test) for _, test in cv.split(X, y)] == [6, 7, 8]
+    # Also a rounding error of zero is zero, as in `fit`.
+    for value in (0.0, 5.6e-17, -5.6e-17):
+        claims = X.select(y=pl.when(is_cell).then(value).otherwise(y))["y"]
+        splits = list(cv.split(X, claims))
+        for (train, _), (expected, _) in zip(splits, without_values, strict=True):
+            assert_array_equal(train, expected)
+        assert [len(test) for _, test in splits] == [6, 6, 8]
+        # In the second split, 1988 has a single training cell, which is zero.
+        left_out = X[without_values[1][1]].join(
+            X[splits[1][1]], on=["origin", "dev"], how="anti"
+        )
+        assert left_out.rows() == [(1988, 2)]
+    # An integer has no rounding error.
+    cents = (y * 1e12).cast(pl.Int64)
+    claims = X.select(y=pl.when(is_cell).then(1).otherwise(cents))["y"]
+    assert [len(test) for _, test in cv.split(X, claims)] == [6, 7, 8]
+    assert [len(test) for _, test in cv.split(X, claims.cast(pl.Float64))] == [6, 6, 8]
+
+    with pytest.raises(ValueError, match="y has 3 elements, but X has 55 rows"):
+        list(cv.split(X, [1.0, 2.0, 3.0]))
+
+
+def test_diagonal_split_needs_links_from_a_positive_value():
+    """A lag whose training links all start from zero has no factor."""
+    df = pl.DataFrame(
+        {
+            "origin": [1, 1, 1, 1, 2, 2, 2, 3, 3, 4],
+            "dev": [1, 2, 3, 4, 1, 2, 3, 1, 2, 1],
+            "claims": [0.0, 5.0, 9.0, 10.0, 0.0, 7.0, 14.0, 4.0, 6.0, 3.0],
+        }
+    )
+    X, y = df.drop("claims"), df["claims"]
+    cv = DiagonalSplit(n_splits=1)
+    ((train, test),) = cv.split(X, y)
+    ((_, test_without_values),) = cv.split(X)
+    assert X[test].rows() == [(2, 3)]
+    assert X[test_without_values].rows() == [(2, 3), (3, 2)]
+    with pytest.warns(UserWarning, match="have no factor"):
+        cl = ChainLadder().fit(X[train], y[train])
+    assert cl.predict(X[test]) == pytest.approx([7 * 9 / 5])
+    with pytest.raises(ValueError, match="needs a development factor"):
+        cl.predict(X[test_without_values])
 
 
 def test_group_without_link_is_left_out_of_a_split(taylor_ashe):
@@ -707,6 +808,41 @@ def test_grid_search(taylor_ashe):
     assert best.cells_.height == X.height
     assert_allclose(search.predict(X), y)
     assert search.best_estimator_.predict_ultimate().height == 10
+
+
+def test_grid_search_on_a_triangle_with_zeros(raa):
+    """Origin periods without claims do not break a relative metric."""
+    X, y = raa
+    is_zero = pl.col("origin").is_in([1988, 1989]) & (pl.col("dev") == 1)
+    claims = X.select(y=pl.when(is_zero).then(0.0).otherwise(y))["y"]
+    search = GridSearchCV(
+        ChainLadder(),
+        {"alpha": [0, 1, 2]},
+        cv=DiagonalSplit(n_splits=3),
+        scoring=make_scorer(mean_gamma_deviance, cells="latest"),
+    )
+    # alpha=0 cannot use the links from zero to another value, and says so.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        search.fit(X, claims)
+    failed = [w for w in caught if issubclass(w.category, FitFailedWarning)]
+    assert len(failed) == 1
+    assert "i.e. below 1" in str(failed[0].message)
+    scores = search.cv_results_["mean_test_score"]
+    assert np.isnan(scores[0])
+    assert np.isfinite(scores[1:]).all()
+    assert search.best_params_ == {"alpha": 1}
+    with pytest.warns(UserWarning, match="2 link.s. start from a value of zero"):
+        expected = ChainLadder().fit(X, claims)
+    assert_frame_equal(search.best_estimator_.factors_, expected.factors_)
+
+    # Without the values, the test sets contain cells that are predicted as zero.
+    cv = list(DiagonalSplit(n_splits=3).split(X))
+    search.set_params(cv=cv, param_grid={"alpha": [1, 2]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        search.fit(X, claims)
+    assert np.isnan(search.cv_results_["mean_test_score"]).all()
 
 
 def test_grid_search_nested_parameters_and_groups(two_lobs):

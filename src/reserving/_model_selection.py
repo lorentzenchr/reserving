@@ -28,6 +28,8 @@ from reserving._validation import (
     check_diagonals,
     check_key_columns,
     check_origin_length,
+    machine_epsilon,
+    zero_rounding_errors,
 )
 
 
@@ -49,6 +51,10 @@ class DiagonalSplit:
       origin period up to the lag of the test cell is reached by at least one
       link of the training set of the same group, so that it has a development
       factor.
+    - If `split` receives the values `y`, as it does from the tools of
+      scikit-learn: the latest training value of the origin period is
+      positive, and only links that start from a positive value count for a
+      development factor.
 
     The next cell of the oldest origin period is therefore never tested, as no
     development factor can be estimated for it. A group without any link in a
@@ -98,6 +104,13 @@ class DiagonalSplit:
 
     The test sets do not partition the data. Tools that require this, such as
     `sklearn.model_selection.cross_val_predict`, cannot be used.
+
+    An origin period without claims so far, i.e. with a latest training value
+    of zero, cannot be developed by a factor: every chain ladder model predicts
+    zero for it. Such a prediction says nothing about the choice between these
+    models, and a relative metric such as the Gamma deviance is not defined for
+    it. Its cells are therefore not tested. Truncated triangles have such
+    origin periods more often than the full one.
 
     The splitter does not see the `sample_weight` of `fit`. If weights of 0
     exclude all link ratios of a development lag in a training set, the test
@@ -163,7 +176,7 @@ class DiagonalSplit:
         return self.n_splits
 
     def split(
-        self, X: pl.DataFrame, y: object = None, groups: object = None
+        self, X: pl.DataFrame, y: ArrayLike | None = None, groups: object = None
     ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
         """Generate the row indices of the training and test sets.
 
@@ -171,8 +184,10 @@ class DiagonalSplit:
         ----------
         X : polars.DataFrame
             Triangle in long format with one row per cell.
-        y : object
-            Ignored, present for compatibility with scikit-learn.
+        y : array-like of shape (n_cells,) or None, default=None
+            Cumulative values of the cells. If given, a test set leaves out
+            the cells that cannot be developed from the values of the training
+            set, see the description of the class.
         groups : object
             Ignored, present for compatibility with scikit-learn. Independent
             triangles are identified by the parameter `group_by`.
@@ -215,22 +230,37 @@ class DiagonalSplit:
             .with_columns(_position=calendar_position(keys, self.origin_length))
         )
         cells = self._align(cells, keys)
+        # Without values, every cell counts as positive.
+        epsilon = 0.0
+        if y is None:
+            cells = cells.with_columns(_value=pl.lit(1.0))
+        else:
+            value = as_float_series(y, name="y", length=X.height)
+            cells = cells.with_columns(_value=value)
+            epsilon = machine_epsilon(y)
         latest = to_int(cells["_position"].max())
         for split in range(self.n_splits, 0, -1):
             cut = latest - split * self.test_size
-            train = cells.filter(pl.col("_position") <= cut)
+            # As `fit` sees it: zero is judged by the values of the training set.
+            train = zero_rounding_errors(
+                cells.filter(pl.col("_position") <= cut),
+                keys,
+                column="_value",
+                epsilon=epsilon,
+            ).sort(keys.cell)
             test = cells.filter(
                 (pl.col("_position") > cut)
                 & (pl.col("_position") <= cut + self.test_size)
             )
-            # Lags that are the target of a link of the training set, i.e. that
-            # get a development factor. `_run` numbers the runs of consecutive
-            # lags: a cell can be predicted if all lags from the one after the
-            # latest training cell of its origin period up to its own lag have a
-            # factor, i.e. if both are in the same run.
-            first = over(pl.col(keys.dev).min(), keys.series)
+            # Lags that are the target of a link of the training set that
+            # starts from a positive value, i.e. that get a development factor.
+            # `_run` numbers the runs of consecutive lags: a cell can be
+            # predicted if all lags from the one after the latest training cell
+            # of its origin period up to its own lag have a factor, i.e. if
+            # both are in the same run.
+            previous = over(pl.col("_value").shift(1), keys.series)
             reached = (
-                train.filter(pl.col(keys.dev) > first)
+                train.filter(previous > 0)
                 .select(*keys.groups, pl.col(keys.dev).cast(pl.Int64))
                 .unique()
                 .sort(keys.lag)
@@ -238,11 +268,17 @@ class DiagonalSplit:
                     _run=pl.col(keys.dev) - over(pl.int_range(pl.len()), keys.groups)
                 )
             )
-            # A group without any link cannot be fitted. It is left out.
+            # A group without any factor cannot be fitted. It is left out.
             if keys.groups:
                 train = train.join(reached, on=keys.groups, how="semi")
-            starts = train.group_by(keys.series).agg(
-                _next=pl.col(keys.dev).cast(pl.Int64).max() + 1
+            # An origin period at zero or below cannot be developed by a factor.
+            starts = (
+                train.group_by(keys.series)
+                .agg(
+                    _next=pl.col(keys.dev).cast(pl.Int64).max() + 1,
+                    _latest=pl.col("_value").last(),
+                )
+                .filter(pl.col("_latest") > 0)
             )
             test = (
                 test.join(starts, on=keys.series, how="inner")

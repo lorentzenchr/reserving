@@ -543,6 +543,13 @@ following `test_size` diagonals.
   one training link of the same group. The cell of the oldest origin is
   therefore never tested. A group without any link in a training set is left
   out of that fold.
+- With the values `y`, which scikit-learn passes to `split`, the same holds
+  for what chain ladder cannot develop: only links from a positive value count
+  for a factor, and an origin period whose latest training value is not
+  positive is not tested. Every chain ladder model predicts zero for an origin
+  period at zero. Such cells cannot rank the models, and no relative metric is
+  defined for them. Without this rule, a single origin period without claims
+  in a truncated triangle turns the score of all candidates into NaN.
 - Late lags are estimated from few links in the truncated triangles, and a
   single 10 × 10 triangle gives a noisy score. Cross-validation is most
   convincing across many groups.
