@@ -1,4 +1,4 @@
-"""Reproduce published results: Mack (1993), Mack (1999) and R ChainLadder.
+"""Reproduce published results: Mack (1993, 1999), England and Verrall (2002), R.
 
 Two kinds of reference values are used:
 
@@ -173,6 +173,82 @@ def test_mack_1999_table_2(mack_1999):
     # of the rounded values of row C_i9, 1.05 * 46577 = 48905.85. The exact value
     # is 48905.31.
     assert_allclose(total["ultimate"] / 1000, 48906, atol=1)
+
+
+# ----------------------------------------------------------------------------
+# England and Verrall (2002): the RAA triangle
+# Years 1 to 10 of the paper are the accident years 1981 to 1990 of the data.
+# ----------------------------------------------------------------------------
+def test_england_verrall_2002_table_1(raa):
+    """Development factors and reserves of Table 1, "ignoring any tail factor"."""
+    cl = ChainLadder().fit(*raa)
+    assert_rounds_to(
+        cl.factors_["f"],
+        ["2.999", "1.624", "1.271", "1.172", "1.113", "1.042", "1.033", "1.017"]
+        + ["1.009"],
+    )
+    assert_rounds_to(
+        cl.predict_ultimate()["reserve"],
+        ["0", "154", "617", "1636", "2747", "3649", "5435", "10907", "10650"]
+        + ["16339"],
+    )
+    assert_rounds_to(cl.predict_ultimate(total=True)["reserve"], ["52135"])
+
+
+def test_england_verrall_2002_tables_12_and_13(raa):
+    """Mack's model: factors, sigma^2 and prediction errors of Tables 12 and 13."""
+    cl = ChainLadder().fit(*raa)
+    # Table 12, j = 2, ..., 10. The paper prints no sigma^2 for j = 10, which
+    # has a single link ratio. Table 13 uses "the value given in Mack (1994b)",
+    # sigma_10^2 = sigma_8^2. This is what the rule of Mack (1993) gives here,
+    # min(7.9^2 / 1.3, 1.3, 7.9) = 1.3.
+    assert cl.factors_["dev"].to_list() == list(range(2, 11))
+    assert_rounds_to(
+        cl.factors_["sigma"] ** 2,
+        ["27883.5", "1108.5", "691.4", "61.2", "119.4", "40.8", "1.3", "7.9", "1.3"],
+    )
+    result = cl.predict_ultimate(return_std=True).filter(pl.col("origin") >= 1982)
+    total = cl.predict_ultimate(total=True, return_std=True)
+    # Table 13, years 2, ..., 10 and overall: prediction error, also in % of
+    # the reserve.
+    assert_rounds_to(
+        result["std"],
+        ["206", "623", "747", "1469", "2002", "2209", "5358", "6333", "24566"],
+    )
+    assert_rounds_to(
+        result["std"] / result["reserve"] * 100,
+        ["134", "101", "46", "53", "55", "41", "49", "59", "150"],
+    )
+    assert_rounds_to(total["std"], ["26909"])
+    assert_rounds_to(total["std"] / total["reserve"] * 100, ["52"])
+
+
+def test_england_verrall_2002_table_14(raa):
+    """Mack's model with sigma_10^2 = sigma_9^2, set with the parameter `factors`."""
+    X, y = raa
+    estimated = ChainLadder().fit(X, y).factors_
+    sigma_9 = estimated.filter(dev=9)["sigma"].item()
+    selected = estimated.with_columns(
+        sigma=pl.when(pl.col("dev") == 10).then(sigma_9).otherwise("sigma")
+    ).with_columns(se=pl.col("sigma") / pl.col("volume").sqrt())
+    cl = ChainLadder(factors=selected).fit(X, y)
+
+    result = cl.predict_ultimate(return_std=True).filter(pl.col("origin") >= 1982)
+    total = cl.predict_ultimate(total=True, return_std=True)
+    assert_rounds_to(
+        result["reserve"],
+        ["154", "617", "1636", "2747", "3649", "5435", "10907", "10650", "16339"],
+    )
+    assert_rounds_to(
+        result["std"],
+        ["500", "863", "1014", "1623", "2065", "2259", "5391", "6348", "24571"],
+    )
+    assert_rounds_to(
+        result["std"] / result["reserve"] * 100,
+        ["324", "140", "62", "59", "57", "42", "49", "60", "150"],
+    )
+    assert_rounds_to(total["std"], ["27172"])
+    assert_rounds_to(total["std"] / total["reserve"] * 100, ["52"])
 
 
 # ----------------------------------------------------------------------------

@@ -20,7 +20,7 @@ def load_taylor_ashe() -> pl.DataFrame:
 
     This is the first example of Mack (1993), Table 1, and probably the most
     used triangle in the reserving literature. It has 10 origin periods and 10
-    development lags.
+    development lags. Mack numbers the origin periods and gives no years.
 
     Returns
     -------
@@ -57,7 +57,8 @@ def load_mortgage() -> pl.DataFrame:
     This is the second example of Mack (1993), Table 4, compiled from a
     competition presented by Sanders (1990). Mack (1999) uses it to illustrate
     tail factors. It has 9 origin periods and 9 development lags. It is less
-    regular than the triangle of Taylor and Ashe.
+    regular than the triangle of Taylor and Ashe. Mack numbers the origin
+    periods and gives no years.
 
     Returns
     -------
@@ -81,3 +82,55 @@ def load_mortgage() -> pl.DataFrame:
     (45, 3)
     """
     return _load("mortgage.csv")
+
+
+def load_raa() -> pl.DataFrame:
+    """Load the run-off triangle of the Reinsurance Association of America (RAA).
+
+    The data are from the Historical Loss Development Study (1991) of the RAA,
+    for automatic facultative general liability, excluding asbestos and
+    environmental claims. The triangle was used by Mack (1994) and is Table 1
+    of England and Verrall (2002), who print it as incremental claims. It has 10
+    origin periods and 10 development lags.
+
+    The origin periods are the accident years 1981 to 1990, as printed by
+    Barnett and Zehnwirth (2000), who also state that the claims are incurred
+    losses. England and Verrall number them from 1 to 10.
+
+    It is a demanding triangle: the accident years differ a lot, the first
+    value of 1982 is very small, and the cumulative claims of 1982 decrease
+    from lag 6 to lag 7.
+
+    Returns
+    -------
+    polars.DataFrame
+        Long frame with the columns `origin` (accident year, 1981 to 1990),
+        `dev` (development lag, 1 to 10) and `claims` (cumulative claims).
+
+    References
+    ----------
+    Barnett, G. and Zehnwirth, B. (2000). Best estimates for reserves.
+    Proceedings of the Casualty Actuarial Society 87, 245-321.
+
+    England, P. D. and Verrall, R. J. (2002). Stochastic claims reserving in
+    general insurance. British Actuarial Journal 8(3), 443-518.
+
+    Mack, T. (1994). Measuring the variability of chain ladder reserve
+    estimates. Casualty Actuarial Society Forum, Spring 1994, 101-182.
+
+    Examples
+    --------
+    >>> from reserving import to_incremental
+    >>> from reserving.datasets import load_raa
+    >>> df = load_raa()
+    >>> to_incremental(df, value="claims").filter(origin=1982, dev=7)
+    shape: (1, 3)
+    ┌────────┬─────┬────────┐
+    │ origin ┆ dev ┆ claims │
+    │ ---    ┆ --- ┆ ---    │
+    │ i64    ┆ i64 ┆ f64    │
+    ╞════════╪═════╪════════╡
+    │ 1982   ┆ 7   ┆ -103.0 │
+    └────────┴─────┴────────┘
+    """
+    return _load("raa.csv")

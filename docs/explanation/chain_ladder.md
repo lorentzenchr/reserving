@@ -132,12 +132,15 @@ stated rule or refuses standard errors, instead of silently assuming a value:
 
 ## Agreement with published results
 
-The tests of the package reproduce the tables of Mack (1993, 1999) to the
-printed digits, and `MackChainLadder` of the R package ChainLadder with
-`est.sigma="Mack"` to 10 significant digits.
+The tests of the package reproduce the tables of Mack (1993, 1999) and the
+results of Mack's model in England and Verrall (2002) to the printed digits,
+and `MackChainLadder` of the R package ChainLadder with `est.sigma="Mack"` to
+10 significant digits.
 
 ## References
 
+- England, P. D. and Verrall, R. J. (2002). Stochastic claims reserving in
+  general insurance. British Actuarial Journal 8(3), 443-518.
 - Mack, T. (1993). Distribution-free calculation of the standard error of chain
   ladder reserve estimates. ASTIN Bulletin 23(2), 213-225.
 - Mack, T. (1999). The standard error of chain ladder reserve estimates:
