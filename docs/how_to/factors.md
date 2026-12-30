@@ -96,9 +96,11 @@ print(zero.factors_.filter(pl.col("dev") == 2).select("dev", "n_links", "f", "si
 - **Other values of `alpha` treat the link differently**, and `alpha < 1` cannot
   use it at all, see
   [Links that start from zero](../explanation/chain_ladder.md#links-that-start-from-zero).
-- **Only a value of exactly zero is treated this way.** A tiny value such as
-  1e-12, e.g. the rounding error of a sum, starts a regular link with a huge link
-  ratio, which inflates `sigma` and the standard errors. Set it to zero first.
+- **A rounding error of zero is zero.** A floating point value such as 5.6e-17,
+  left over by a sum of amounts that cancel, is treated like a value of zero.
+  The limit is 100 times the machine epsilon of the dtype, relative to the
+  largest value of the triangle. With an integer or decimal dtype, only zero is
+  zero.
 - **A link from zero to zero is not used.** An origin period without claims
   changes nothing.
 - **A lag whose links all start from zero has no factor.** It has to be

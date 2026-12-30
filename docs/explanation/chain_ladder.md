@@ -83,12 +83,21 @@ for $\alpha < 2$ and follows a rule instead:
   and the link carries no information. In both cases $\hat\sigma_j$ is
   estimated from the other links, with their residuals against $\hat f_j$. The
   standard errors that need this factor do not reflect claims that emerge from
-  zero and may be too low.
-- **Only a value of exactly zero is treated this way**, and only an `alpha` of
-  exactly 1 lets the link enter the factor. A tiny positive value, e.g. the
-  rounding error of a sum, starts a regular link with a huge link ratio. This
-  inflates $\hat\sigma_j$ and the standard errors, and for $\alpha < 1$ the
-  factor as well. Set such values to zero.
+  zero and may be too low. For $\alpha > 2$, leaving the link out is the
+  conservative choice: in the limit of a previous value that tends to zero, it
+  would count as one more link without error, which lowers $\hat\sigma_j$.
+- **Zero includes the rounding errors of zero.** Cumulative claims are sums of
+  amounts that may cancel, e.g. a case reserve that is set up and released. In
+  floating point arithmetic, the result is often not zero but a value like
+  5.6e-17. As the start of a link, it has a huge link ratio without any
+  meaning, which inflates $\hat\sigma_j$ and the standard errors, and for
+  $\alpha < 1$ the factor as well. A value therefore counts as zero if its
+  absolute value is at most 100 times the machine epsilon of its dtype,
+  relative to the largest absolute value of its triangle. This is 2.2e-14 for
+  Float64 and 1.2e-5 for Float32, far below what the data can resolve at that
+  scale. Integer and decimal dtypes have no rounding errors, so there only
+  zero is zero. For `alpha`, there is no such tolerance: only an `alpha` of
+  exactly 1 lets a link from zero enter the factor.
 - **A lag without a link that starts from a positive value has no factor**, as
   a lag without links. It can be given by `factors`.
 - **A lag whose factor is given by `factors` needs no estimate.** `fit` neither

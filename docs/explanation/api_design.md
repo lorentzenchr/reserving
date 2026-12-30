@@ -958,7 +958,7 @@ in one polars query for all groups. All output frames carry the group columns.
 
 - a previous value that is negative: error that names the cells, unless their
   weight is 0 or the factor of the lag is given by `factors`;
-- a previous value of exactly zero: a link from zero to zero is not used. For
+- a previous value of zero: a link from zero to zero is not used. For
   a link from zero to another value, the factor is the limit of a previous
   value that tends to zero: the link enters it for $\alpha = 1$, has no
   influence for $\alpha > 1$, and is an error for $\alpha < 1$, where the limit
@@ -973,8 +973,18 @@ in one polars query for all groups. All output frames carry the group columns.
   place of the zero, as in Richman & Wüthrich (2026), gives the limit of the
   factor up to an arbitrary number, makes $\hat\sigma_j$ depend on this number
   without bound, and is only needed where no closed form exists ([§12]). For
-  the same reason there is no tolerance: a tiny positive value is a regular
-  link;
+  $\alpha > 2$, the link is left out of $\hat\sigma_j$ although the limit
+  would count it as a link without error: the conservative choice;
+- a rounding error of zero: zero. Cumulative claims are sums of amounts that
+  may cancel, which leaves values like 5.6e-17 in floating point arithmetic.
+  As the start of a link they inflate $\hat\sigma_j$ without bound. The dtype
+  tells what a rounding error is: a value of `y` counts as zero if its absolute
+  value is at most 100 times the machine epsilon of its dtype, relative to the
+  largest absolute value of its group. Sums that cancel are a few epsilons off,
+  and no real amount is that small relative to the triangle: the limit is
+  2.2e-14 for Float64 and 1.2e-5 for Float32. Integer and decimal dtypes are
+  exact, so there only zero is zero. The limit is relative, so the unit of the
+  data does not matter, and it is no parameter;
 - a lag without any link with positive weight that starts from a positive
   value: no factor, and an error when a
   prediction needs it. The end of development is the later of the last observed

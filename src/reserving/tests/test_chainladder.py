@@ -772,6 +772,88 @@ def test_link_from_zero_is_the_limit_of_a_small_value(raa, alpha):
     assert_allclose(fits[0].factors_["volume"], fits[1].factors_["volume"], rtol=1e-7)
 
 
+def _zero_tolerance(y, dtype):
+    """Largest absolute value that counts as a rounding error of zero."""
+    epsilon = np.finfo(np.float32 if dtype == pl.Float32 else np.float64).eps
+    return 100 * float(epsilon) * y.abs().max()
+
+
+@pytest.mark.parametrize("dtype", [pl.Float64, pl.Float32])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_rounding_error_of_zero_counts_as_zero(raa, dtype, sign):
+    """E.g. 0.1 + 0.2 - 0.3 = 5.6e-17 as the sum of amounts that cancel."""
+    X, y = raa
+    # The values of the triangle are integers below 2^24, so exact as Float32.
+    y = y.cast(dtype)
+    tolerance = _zero_tolerance(y, dtype)
+    assert tolerance == pytest.approx(
+        6.0e-10 if dtype == pl.Float64 else 0.32, rel=0.01
+    )
+    with pytest.warns(UserWarning, match="1 link.s. start from a value of zero"):
+        zero = ChainLadder().fit(X, _with_value(X, y, origin=1984, dev=1, value=0.0))
+    for value in (5.6e-17, 0.99 * tolerance):
+        claims = _with_value(X, y, origin=1984, dev=1, value=sign * value).cast(dtype)
+        with pytest.warns(UserWarning, match="1 link.s. start from a value of zero"):
+            cl = ChainLadder().fit(X, claims)
+        assert_frame_equal(cl.factors_, zero.factors_)
+        assert_frame_equal(cl.links_, zero.links_)
+        assert_frame_equal(cl.cells_, zero.cells_)
+
+    # A value above the tolerance is a value: a regular link, or an error.
+    claims = _with_value(X, y, origin=1984, dev=1, value=sign * 1.01 * tolerance)
+    if sign == -1:
+        with pytest.raises(ValueError, match="must not be negative"):
+            ChainLadder().fit(X, claims.cast(dtype))
+        return
+    cl = ChainLadder().fit(X, claims.cast(dtype))  # no warning
+    assert _lag_2(cl)["n_links"] == 9
+    assert cl.links_.filter(origin=1984, dev=2)["link_ratio"].item() > 1e4
+    assert _lag_2(cl)["sigma"] > 10 * _lag_2(zero)["sigma"]
+
+
+def test_rounding_error_of_zero_depends_on_the_input(raa):
+    """A dtype without rounding errors has none, as have other units."""
+    X, y = raa
+    # In units of 1e-10, a value of 1 is below what Float64 resolves at the
+    # largest value of the triangle. As an integer, it is a value.
+    large = (y.cast(pl.Int64) * 10**10).rename("claims")
+    claims = _with_value(X, large, origin=1984, dev=1, value=1)
+    assert claims.dtype == pl.Int64
+    as_int = [claims, claims.cast(pl.Decimal(38, 0)), claims.to_numpy()]
+    for exact in [*as_int, claims.to_list()]:
+        cl = ChainLadder().fit(X, exact)  # no warning
+        assert _lag_2(cl)["n_links"] == 9
+        assert cl.cells_.filter(origin=1984, dev=1)["value"].item() == 1.0
+    as_float = [
+        claims.cast(pl.Float64),
+        [float(c) for c in claims],
+        claims.to_numpy() * 1.0,
+    ]
+    as_float += [claims.cast(pl.Float32), claims.to_numpy().astype(np.float32)]
+    for rounded in as_float:
+        with pytest.warns(UserWarning, match="1 link.s. start from a value of zero"):
+            cl = ChainLadder().fit(X, rounded)
+        assert cl.cells_.filter(origin=1984, dev=1)["value"].item() == 0.0
+
+    # Zero is relative to the largest value of the group: the result does not
+    # depend on the unit, nor on the other groups.
+    small = _with_value(X, y, origin=1984, dev=1, value=1e-3)
+    tiny = _with_value(X, y, origin=1984, dev=1, value=1e-12)
+    regular = ChainLadder().fit(X, small)
+    both = stack(
+        a=X.with_columns(claims=small),
+        b=X.with_columns(claims=tiny * 1e12),
+        c=X.with_columns(claims=tiny * 1e-30),
+    )
+    with pytest.warns(UserWarning, match="2 link.s. start from a value") as w:
+        cl = ChainLadder(group_by="lob").fit(*xy(both))
+    assert "'lob': 'a'" not in str(w[0].message)
+    factors = cl.factors_.partition_by("lob", as_dict=True, include_key=False)
+    assert_frame_equal(factors[("a",)], regular.factors_, rel_tol=RTOL)
+    assert_allclose(factors[("b",)]["f"], factors[("c",)]["f"], rtol=RTOL)
+    assert factors[("b",)]["n_links"].to_list() == factors[("c",)]["n_links"].to_list()
+
+
 @pytest.mark.parametrize("alpha", [1.5, 2, 3])
 def test_link_from_zero_has_no_influence_for_alpha_above_one(raa, alpha):
     X, y = raa

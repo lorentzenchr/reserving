@@ -23,6 +23,8 @@ from reserving._validation import (
     check_diagonals,
     check_key_columns,
     check_origin_length,
+    machine_epsilon,
+    zero_rounding_errors,
 )
 
 
@@ -84,7 +86,8 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
         -------
         polars.DataFrame
             The key columns, `value` (y) and `weight` (sample_weight or 1),
-            sorted by the key columns.
+            sorted by the key columns. Values that are a rounding error of
+            zero are set to zero.
         """
         keys = self._keys()
         check_key_columns(X, keys)
@@ -103,9 +106,11 @@ class BaseDevelopmentEstimator(RegressorMixin, BaseEstimator, ABC):
             if (weight < 0).any():
                 msg = "sample_weight must not be negative."
                 raise ValueError(msg)
-        return (
-            X.select(keys.cell).with_columns(value=value, weight=weight).sort(keys.cell)
+        cells = X.select(keys.cell).with_columns(value=value, weight=weight)
+        cells = zero_rounding_errors(
+            cells, keys, column="value", epsilon=machine_epsilon(y)
         )
+        return cells.sort(keys.cell)
 
     def _store_cells(self, cells: pl.DataFrame) -> None:
         """Store the training cells and the latest cell of every origin period."""

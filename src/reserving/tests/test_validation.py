@@ -21,6 +21,7 @@ from reserving import (
     validate_triangle,
 )
 from reserving._keys import RESERVED_NAMES, make_keys
+from reserving._validation import machine_epsilon
 from reserving.datasets import load_mortgage, load_taylor_ashe
 
 from ._helpers import stack
@@ -335,6 +336,9 @@ def _triangles_with_problems() -> pl.DataFrame:
             .then(0.0)
             .otherwise("claims")
         ),
+        "rounding error of zero": ta.with_columns(
+            claims=pl.when(is_cell(9, 1)).then(1e-9).otherwise("claims")
+        ),
         "triangle of zeros": ta.with_columns(claims=pl.lit(0.0)),
         "no link into the last lag": ta,
     }
@@ -388,6 +392,7 @@ def test_triangle_summary():
         "gap": {"n_cells": 54, "n_gaps": 1, "n_links": 43},
         "short origin": {"n_cells": 54, "n_short_origins": 1, "n_links": 44},
         "previous value of zero": {"n_from_zero": 1},
+        "rounding error of zero": {"n_from_zero": 1},
         "excluded link from zero": {"n_links": 44},
         "negative previous value": {"n_negative": 1},
         # Its links lead from zero to zero. The last lag has no other link.
@@ -417,6 +422,10 @@ def test_triangle_summary():
         for key, value in fine.items()
         if key not in ("lob", "n_negative", "n_from_zero")
     }
+    # A dtype without rounding errors has no rounding error of zero.
+    cents = df.with_columns((pl.col("claims") * 1e11).round().cast(pl.Int64))
+    exact = triangle_summary(cents, group_by="lob", value="claims", weight="w")
+    assert exact.filter(lob="rounding error of zero")["n_from_zero"].item() == 0
     # Without values, every link counts for a factor.
     without_values = triangle_summary(df, group_by="lob", weight="w")
     assert without_values.filter(lob="triangle of zeros")["n_factors"].item() == 9
@@ -466,10 +475,30 @@ def test_triangle_summary_agrees_with_the_estimator():
         "no link into the last lag",
         "origin period of zeros",
         "previous value of zero",
+        "rounding error of zero",
     ]
-    with pytest.warns(UserWarning, match="10 link.s. start from a value of zero"):
+    with pytest.warns(UserWarning, match="11 link.s. start from a value of zero"):
         cl = fit(df.join(good, on="lob", how="semi"))
-    assert cl.factors_["lob"].n_unique() == 6
+    assert cl.factors_["lob"].n_unique() == 7
+
+
+def test_machine_epsilon():
+    """The dtype tells how large a rounding error of zero can be."""
+    eps_32, eps_64 = float(np.finfo(np.float32).eps), float(np.finfo(float).eps)
+    floats = [1.0, 2.5]
+    for values in (floats, np.array(floats), pl.Series(floats)):
+        assert machine_epsilon(values) == eps_64
+    for values in (
+        np.array(floats, dtype=np.float32),
+        pl.Series(floats, dtype=pl.Float32),
+    ):
+        assert machine_epsilon(values) == eps_32
+    exact = [[1, 2], np.array([1, 2]), pl.Series([1, 2]), [True, False]]
+    exact += [pl.Series(floats).cast(pl.Decimal(10, 2))]
+    # Half precision resolves 0.1%, which is no precision for claims.
+    exact += [np.array(floats, dtype=np.float16)]
+    for values in exact:
+        assert machine_epsilon(values) == 0.0
 
 
 def test_triangle_summary_errors(df):

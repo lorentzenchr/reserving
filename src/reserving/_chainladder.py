@@ -183,8 +183,7 @@ class ChainLadder(BaseDevelopmentEstimator):
       only meaningful if the other data has the same unit, e.g. the same
       currency, and the same `alpha`. The package cannot check this.
 
-    A link that starts from a cumulative value of exactly zero has no link
-    ratio. To the factor it contributes the limit of a previous value that
+    A link that starts from a cumulative value of zero has no link ratio. To the factor it contributes the limit of a previous value that
     tends to zero, in which it adds $w_{i,j} C_{i,j-1}^{\alpha - 1} C_{i,j}$ to
     the numerator of $\hat f_j$, see Richman and Wüthrich (2026) for
     $\alpha = 1$. $\hat\sigma_j$ has no finite limit for $\alpha < 2$ and
@@ -202,16 +201,25 @@ class ChainLadder(BaseDevelopmentEstimator):
       were excluded: the claims that follow a zero are not in the factor. It
       enters $\hat\sigma_j$ only for $\alpha = 2$, where the variance of the
       model does not depend on the previous value, with the residual
-      $C_{i,j} \sqrt{w_{i,j}} / \hat\sigma_j$.
+      $C_{i,j} \sqrt{w_{i,j}} / \hat\sigma_j$. For $\alpha > 2$ it is left
+      out. This is the conservative choice: in the limit, it would count as
+      one more link without error, which lowers $\hat\sigma_j$.
     - With $\alpha < 1$, its link ratio is infinite and leaves no finite
       factor. `fit` raises.
 
     `fit` warns in the second and the third case. Further:
 
     - $\alpha$ has to be exactly 1 for a link from zero to enter the factor.
-    - Only a value of exactly zero is treated this way. A tiny positive value,
-      e.g. the rounding error of a cumulative sum, starts a regular link with
-      a huge link ratio, which inflates $\hat\sigma_j$.
+      There is no tolerance for $\alpha$.
+    - Zero includes the rounding errors of zero. Cumulative claims are sums
+      of amounts that may cancel, which in floating point arithmetic gives
+      values like 5.6e-17. As the start of a link, such a value has a huge
+      link ratio without any meaning, which inflates $\hat\sigma_j$. A value
+      of `y` therefore counts as zero if its absolute value is at most 100
+      times the machine epsilon of the dtype of `y`, relative to the largest
+      absolute value of its group: 2.2e-14 for Float64 and 1.2e-5 for
+      Float32. Integer and decimal dtypes have no rounding errors, so there
+      only zero is zero. `cells_` shows the values as they are used.
     - A lag without a link that starts from a positive value has no factor.
     - If the factor of a lag is given by `factors`, `fit` neither raises nor
       warns for the links into this lag. A link that cannot be used, also one
@@ -304,7 +312,8 @@ class ChainLadder(BaseDevelopmentEstimator):
             Triangle in long format: one row per observed cell with the columns
             named by `origin`, `dev` and `group_by`. Other columns are ignored.
         y : array-like of shape (n_rows,)
-            Cumulative claims of the cells.
+            Cumulative claims of the cells. A floating point value that is a
+            rounding error of zero counts as zero, see the Notes of the class.
         sample_weight : array-like of shape (n_rows,) or None, default=None
             Weight of the link that leads into the cell, i.e. of its link ratio.
             A weight of 0 excludes the link ratio from the estimation of the

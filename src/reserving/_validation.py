@@ -271,6 +271,52 @@ def as_float_series(values: ArrayLike, *, name: str, length: int) -> pl.Series:
     return series
 
 
+# A value counts as a rounding error of zero if its absolute value is at most
+# this number of machine epsilons of its dtype, relative to the largest absolute
+# value of its triangle. Sums of amounts that cancel are a few epsilons off.
+ZERO_TOLERANCE = 100
+
+
+def machine_epsilon(values: ArrayLike) -> float:
+    """Relative precision of the floating point dtype of `values`.
+
+    It is zero for a dtype without rounding errors, e.g. integer or decimal:
+    there, a tiny value is a value.
+    """
+    if isinstance(values, pl.Series):
+        if values.dtype == pl.Float32:
+            return float(np.finfo(np.float32).eps)
+        return float(np.finfo(np.float64).eps) if values.dtype.is_float() else 0.0
+    dtype = np.asarray(values).dtype
+    # Half precision is no dtype for claims: its epsilon is 0.1%.
+    if dtype.kind == "f" and dtype.itemsize >= 4:
+        return float(np.finfo(dtype).eps)
+    return 0.0
+
+
+def zero_rounding_errors(
+    cells: pl.DataFrame, keys: Keys, *, column: str, epsilon: float
+) -> pl.DataFrame:
+    """Set the values of `column` that are a rounding error of zero to zero.
+
+    Cumulative claims that are sums of amounts that cancel, e.g. a case
+    reserve that is set up and released, are often not exactly zero in floating
+    point arithmetic, but e.g. 5.6e-17. As the start of a link, such a value
+    gives a link ratio without any meaning. A value is taken as such an error
+    if its absolute value is at most `ZERO_TOLERANCE * epsilon` times the
+    largest absolute value of its group, where `epsilon` is the machine epsilon
+    of the dtype of the data. This is far below any amount that a value of the
+    group could resolve.
+    """
+    if epsilon == 0:
+        return cells
+    scale = over(pl.col(column).abs().max(), keys.groups)
+    is_rounding_error = pl.col(column).abs() <= ZERO_TOLERANCE * epsilon * scale
+    return cells.with_columns(
+        pl.when(is_rounding_error).then(0.0).otherwise(pl.col(column)).alias(column)
+    )
+
+
 def validate_triangle(
     df: pl.DataFrame,
     *,
@@ -441,6 +487,9 @@ def triangle_summary(
     factor is given with the parameter `factors`, and a given factor also
     counts as a factor. The summary does not know the given factors.
 
+    As in `fit`, a floating point value that is a rounding error of zero
+    counts as zero, see the Notes of [`ChainLadder`][reserving.ChainLadder].
+
     The parameter `last_n` of the estimator excludes further links. The
     summary does not know it.
 
@@ -482,6 +531,11 @@ def triangle_summary(
             raise ValueError(msg)
         series = as_float_series(df[column], name=column, length=df.height)
         cells = cells.with_columns(series.alias(name))
+    if value is not None:
+        # As in `fit` of the estimators.
+        cells = zero_rounding_errors(
+            cells, keys, column="_value", epsilon=machine_epsilon(df[value])
+        )
     if weight is None:
         cells = cells.with_columns(_weight=pl.lit(1.0))
     elif (cells["_weight"] < 0).any():
