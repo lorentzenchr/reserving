@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import polars as pl
 
 from reserving._keys import Keys, make_keys
+from reserving._utils import describe_rows
 from reserving._validation import check_cells, check_key_columns
 
 
@@ -100,8 +101,12 @@ def to_long(
     """Unpivot a wide triangle to long format.
 
     Every column that is not `origin` or in `group_by` is taken as a development
-    lag. Its name must be an integer, e.g. ``"1"``. Empty cells (null) are
-    dropped.
+    lag. Its name must be an integer, e.g. ``"1"``. Empty cells (null) before
+    the first and after the last value of an origin period are dropped: they
+    are no cells of the triangle. A null in between is kept. It is a cell
+    whose value is unknown, see [`ChainLadder`][reserving.ChainLadder]. A
+    value on the latest diagonal that is unknown cannot be told from a future
+    cell and is dropped as well.
 
     Parameters
     ----------
@@ -160,12 +165,18 @@ def to_long(
             f"integer names, got {lag_columns}."
         )
         raise ValueError(msg) from exc
+    known = pl.col(value).is_not_null()
     long = (
         df.unpivot(
             on=lag_columns, index=keys.series, variable_name=keys.dev, value_name=value
         )
         .with_columns(pl.col(keys.dev).cast(pl.Int64))
-        .drop_nulls(value)
+        .filter(
+            pl.col(keys.dev).is_between(
+                pl.when(known).then(keys.dev).min().over(keys.series),
+                pl.when(known).then(keys.dev).max().over(keys.series),
+            )
+        )
         .sort(keys.cell)
     )
     check_key_columns(long, keys, name="df")
@@ -242,6 +253,10 @@ def to_cumulative(
 ) -> pl.DataFrame:
     """Convert incremental claims to cumulative claims.
 
+    An increment of null is refused: one increment that is unknown leaves all
+    later cumulative values of its origin period unknown, and null often
+    stands for a period without claims instead, i.e. for zero.
+
     Parameters
     ----------
     df : polars.DataFrame
@@ -276,6 +291,15 @@ def to_cumulative(
     [10.0, 15.0, 12.0]
     """
     keys = _checked_keys(df, origin, dev, group_by, value)
+    unknown = df.filter(pl.col(value).is_null()).select(keys.cell).sort(keys.cell)
+    if unknown.height > 0:
+        msg = (
+            f"Column {value!r} contains null. An increment that is unknown leaves "
+            "all later cumulative values of its origin period unknown. If null "
+            "stands for a period without claims, replace it by zero first, e.g. "
+            f"with fill_null(0):{describe_rows(unknown)}"
+        )
+        raise ValueError(msg)
     return df.with_columns(pl.col(value).cum_sum().over(keys.series, order_by=keys.dev))
 
 
@@ -290,7 +314,8 @@ def to_incremental(
     """Convert cumulative claims to incremental claims.
 
     The increment of the first development lag of an origin period is its
-    cumulative value.
+    cumulative value. A cumulative value of null, i.e. one that is unknown,
+    leaves the increment of its cell and of the next one unknown.
 
     Parameters
     ----------
@@ -333,4 +358,7 @@ def to_incremental(
         # Increments can be negative, which unsigned integers cannot hold.
         cumulative = cumulative.cast(pl.Int64)
     previous = cumulative.shift(1).over(keys.series, order_by=keys.dev)
-    return df.with_columns(cumulative - previous.fill_null(0))
+    is_first = pl.col(keys.dev).shift(1).over(keys.series, order_by=keys.dev).is_null()
+    return df.with_columns(
+        pl.when(is_first).then(cumulative).otherwise(cumulative - previous).alias(value)
+    )

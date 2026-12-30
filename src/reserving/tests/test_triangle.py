@@ -54,10 +54,68 @@ def test_to_long_names_and_errors():
         to_long(wide)
     with pytest.raises(TypeError, match=r"polars\.DataFrame"):
         to_long({"origin": [1]})
-    # A gap inside an origin period is not a valid triangle.
-    gap = pl.DataFrame({"origin": [1], "1": [1.0], "2": [None], "3": [3.0]})
-    with pytest.raises(ValueError, match="consecutive"):
-        to_long(gap)
+
+
+def test_to_long_keeps_cells_whose_value_is_unknown():
+    """A null between two values of an origin period is a cell of the triangle."""
+    wide = pl.DataFrame(
+        {
+            "origin": [1, 2, 3, 4],
+            "1": [None, 5.0, 7.0, None],
+            "2": [1.0, None, 8.0, None],
+            "3": [None, None, None, None],
+            "4": [3.0, 6.0, None, None],
+            "5": [None, None, None, None],
+        }
+    )
+    long = to_long(wide)
+    assert long.rows() == [
+        # Without the cells before the first value and after the last one.
+        *[(1, 2, 1.0), (1, 3, None), (1, 4, 3.0)],
+        *[(2, 1, 5.0), (2, 2, None), (2, 3, None), (2, 4, 6.0)],
+        *[(3, 1, 7.0), (3, 2, 8.0)],
+        # And without an origin period that has no value at all.
+    ]
+    assert to_wide(long, "value").rows() == [
+        (1, None, 1.0, None, 3.0),
+        (2, 5.0, None, None, 6.0),
+        (3, 7.0, 8.0, None, None),
+    ]
+
+
+def test_cumulative_and_incremental_of_values_that_are_unknown():
+    df = pl.DataFrame(
+        {
+            "origin": [1, 1, 1, 1, 1, 2, 2],
+            "dev": [1, 2, 3, 4, 5, 2, 3],
+            "paid": [10.0, None, 15.0, 17.0, None, 4.0, 9.0],
+        }
+    )
+    # Neither the increment into the cell nor the one out of it is known. The
+    # first cell of an origin period has no previous cell, at any lag.
+    incremental = to_incremental(df, "paid")
+    assert incremental["paid"].to_list() == [10.0, None, None, 2.0, None, 4.0, 5.0]
+    assert_frame_equal(incremental.drop("paid"), df.drop("paid"))
+    # In any row order.
+    shuffled = df.sample(fraction=1, seed=1)
+    assert_frame_equal(
+        to_incremental(shuffled, "paid").sort("origin", "dev"), incremental
+    )
+    counts = df.with_columns(pl.col("paid").cast(pl.UInt32))
+    assert to_incremental(counts, "paid")["paid"].to_list() == [
+        *[10, None, None, 2, None, 4, 5]
+    ]
+    # An increment that is unknown leaves no cumulative value after it.
+    with pytest.raises(ValueError, match="Column 'paid' contains null") as excinfo:
+        to_cumulative(incremental, "paid")
+    message = str(excinfo.value)
+    assert "fill_null(0)" in message
+    assert message.endswith(
+        "{'origin': 1, 'dev': 2}\n  {'origin': 1, 'dev': 3}\n  {'origin': 1, 'dev': 5}"
+    )
+    # The link ratios into and out of the cell are unknown as well.
+    ratios = link_ratios(df, "paid")["link_ratio"].to_list()
+    assert ratios == [None, None, None, 17 / 15, None, None, 9 / 4]
 
 
 def test_cumulative_incremental_round_trip(grouped):
