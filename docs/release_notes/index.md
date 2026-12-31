@@ -3,6 +3,7 @@
 All notable changes of the package, with one page per minor version. Patch
 versions are listed on the page of their minor version.
 
+- [Version 0.3](0.3.md), not released yet
 - [Version 0.2](0.2.md), released on 2026-12-31
 - [Version 0.1](0.1.md), released on 2026-12-28
 
