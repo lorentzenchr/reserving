@@ -8,7 +8,7 @@ import numpy as np
 import polars as pl
 
 from reserving._keys import Keys
-from reserving._utils import aggregate, describe_rows, to_int
+from reserving._utils import describe_rows, to_int
 
 # Columns of standard errors: the standard error of prediction and its two
 # parts, with std^2 = std_process^2 + std_parameter^2.
@@ -55,7 +55,7 @@ def project(
     factors: pl.DataFrame,
     keys: Keys,
     *,
-    observed_end: pl.DataFrame,
+    training_end: pl.DataFrame,
     alpha: float,
     return_std: bool,
 ) -> Projection:
@@ -74,8 +74,8 @@ def project(
     above: the process variance with the term of sigma_j, and the parameter
     variance with the term of se(f_j).
 
-    The end of development of a group is the later of its last observed lag
-    of the training data, `observed_end`, and its last lag with a factor. It
+    The end of development of a group is the later of the last lag of its
+    training cells, `training_end`, and its last lag with a factor. It
     does not depend on the cells to start from: an origin period that starts
     beyond it has no future cells. Missing factors in between do not raise
     here: the cells that need them are null, see `Projection`, and the caller
@@ -94,9 +94,12 @@ def project(
         lag to this lag.
     keys : Keys
         Names of the key columns.
-    observed_end : polars.DataFrame
-        Last observed development lag of the training data per group, with
-        the group columns and `latest_dev`, see `last_observed_lag`.
+    training_end : polars.DataFrame
+        Last development lag of the training cells per group, with the
+        group columns and `last_dev`. A cell whose value is unknown counts
+        as well: the rows define the triangle, and the development must not
+        end earlier because the value of the only cell at the last lag is
+        unknown.
     alpha : float
         Variance exponent.
     return_std : bool
@@ -105,7 +108,7 @@ def project(
     # The recursion is sequential in the development lag but independent across
     # origin periods and groups. It is therefore run on dense arrays of shape
     # (origin periods, lags) and (groups, lags), with one loop over the lags.
-    grid = _make_grid(latest, factors, keys, observed_end)
+    grid = _make_grid(latest, factors, keys, training_end)
     factors = grid.factors
     groups, n_groups, n_lags = grid.groups, grid.n_groups, grid.n_lags
     group, start, start_value, end = grid.group, grid.start, grid.start_value, grid.end
@@ -193,34 +196,12 @@ def project(
     return Projection(cells=cells, totals=totals)
 
 
-def last_observed_lag(cells: pl.DataFrame, keys: Keys) -> pl.DataFrame:
-    """Last development lag of the training cells per group, the `observed_end`.
-
-    A cell whose value is unknown counts as well: the rows define the
-    triangle, and the development must not end earlier because the value of
-    the only cell at the last lag is unknown.
-
-    Parameters
-    ----------
-    cells : polars.DataFrame
-        The training cells, with the key columns.
-    keys : Keys
-        Names of the key columns.
-
-    Returns
-    -------
-    polars.DataFrame
-        One row per group with the group columns and the lag in `latest_dev`.
-    """
-    return aggregate(cells, keys.groups, pl.col(keys.dev).max().alias("latest_dev"))
-
-
 def share_developed(
     latest: pl.DataFrame,
     factors: pl.DataFrame,
     keys: Keys,
     *,
-    observed_end: pl.DataFrame,
+    training_end: pl.DataFrame,
 ) -> pl.DataFrame:
     """Share of the ultimate that an origin period has developed so far.
 
@@ -241,8 +222,8 @@ def share_developed(
         column and `f`.
     keys : Keys
         Names of the key columns.
-    observed_end : polars.DataFrame
-        Last observed development lag of the training data per group, as in
+    training_end : polars.DataFrame
+        Last development lag of the training cells per group, as in
         `project`.
 
     Returns
@@ -254,7 +235,7 @@ def share_developed(
           null if a later lag has no positive factor, which leaves no share.
         - `_missing_dev`: the first such lag, null if there is none.
     """
-    grid = _make_grid(latest, factors, keys, observed_end)
+    grid = _make_grid(latest, factors, keys, training_end)
     share = _shares(grid)[grid.group, grid.start]
     unusable = grid.is_future() & ~(grid.f[grid.group] > 0)
     # The first later lag without a usable factor, if there is one.
@@ -272,7 +253,7 @@ def project_direct(
     factors: pl.DataFrame,
     keys: Keys,
     *,
-    observed_end: pl.DataFrame,
+    training_end: pl.DataFrame,
 ) -> Projection:
     """Spread a given amount over the future lags by the development pattern.
 
@@ -295,8 +276,8 @@ def project_direct(
         column and `f`.
     keys : Keys
         Names of the key columns.
-    observed_end : polars.DataFrame
-        Last observed development lag of the training data per group, as in
+    training_end : polars.DataFrame
+        Last development lag of the training cells per group, as in
         `project`.
 
     Returns
@@ -306,7 +287,7 @@ def project_direct(
         an origin period whose level is null or whose share developed is not
         defined, see `share_developed`.
     """
-    grid = _make_grid(latest, factors, keys, observed_end)
+    grid = _make_grid(latest, factors, keys, training_end)
     share = _shares(grid)[grid.group]
     share_start = share[np.arange(grid.group.shape[0]), grid.start]
     level = grid.latest["_level"].cast(pl.Float64).to_numpy()
@@ -343,8 +324,8 @@ class _Grid:
     start_value : ndarray of shape (n_series,)
         Value of the cell to start from.
     end : ndarray of shape (n_groups,)
-        Index of the end of development of a group: the later of its last
-        observed lag of the training data and its last lag with a factor. A
+        Index of the end of development of a group: the later of the last
+        lag of its training cells and its last lag with a factor. A
         lag in between may lack a factor. It does not depend on `latest`: an
         origin period may start beyond it, and the index may be negative.
     factor_group, factor_lag : ndarray of shape (n_factors,)
@@ -400,13 +381,13 @@ class _Grid:
 
 
 def _make_grid(
-    latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys, observed_end: pl.DataFrame
+    latest: pl.DataFrame, factors: pl.DataFrame, keys: Keys, training_end: pl.DataFrame
 ) -> _Grid:
     dev_dtype = factors.schema[keys.dev]
-    groups = _group_index(latest, factors, observed_end, keys)
+    groups = _group_index(latest, factors, training_end, keys)
     latest = _with_group_index(latest, groups, keys).sort("_group", keys.origin)
     factors = _with_group_index(factors, groups, keys).filter(pl.col("f").is_not_null())
-    observed_end = _with_group_index(observed_end, groups, keys)
+    training_end = _with_group_index(training_end, groups, keys)
     n_groups = groups.height
 
     first_dev = to_int(latest["latest_dev"].min()) if latest.height > 0 else 0
@@ -420,9 +401,9 @@ def _make_grid(
     factor_lag = factors[keys.dev].to_numpy().astype(np.int64) - first_dev
     # A group without observed lag and without factor has no development.
     end = np.full(n_groups, -1, dtype=np.int64)
-    observed_group = observed_end["_group"].to_numpy().astype(np.intp)
-    observed_lag = observed_end["latest_dev"].to_numpy().astype(np.int64) - first_dev
-    np.maximum.at(end, observed_group, observed_lag)
+    training_group = training_end["_group"].to_numpy().astype(np.intp)
+    training_lag = training_end["last_dev"].to_numpy().astype(np.int64) - first_dev
+    np.maximum.at(end, training_group, training_lag)
     np.maximum.at(end, factor_group, factor_lag)
     # The arrays also cover an origin period that starts beyond the end.
     n_lags = int(max(end.max(initial=0), start.max(initial=0))) + 1
@@ -552,12 +533,12 @@ def check_complete(
 
 
 def _group_index(
-    latest: pl.DataFrame, factors: pl.DataFrame, observed_end: pl.DataFrame, keys: Keys
+    latest: pl.DataFrame, factors: pl.DataFrame, training_end: pl.DataFrame, keys: Keys
 ) -> pl.DataFrame:
     """Frame of all groups with a running index in column `_group`."""
     if not keys.groups:
         return pl.DataFrame({"_group": [0]}, schema={"_group": pl.UInt32})
-    frames = (latest, factors, observed_end)
+    frames = (latest, factors, training_end)
     return (
         pl.concat([frame.select(keys.groups) for frame in frames])
         .unique()

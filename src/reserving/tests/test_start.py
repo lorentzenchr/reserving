@@ -8,7 +8,8 @@ import pytest
 from numpy.testing import assert_allclose
 from polars.testing import assert_frame_equal
 
-from reserving import BornhuetterFerguson, CapeCod, ChainLadder
+from reserving import BornhuetterFerguson, CapeCod, ChainLadder, LossRatio
+from reserving._base import Start
 from reserving.datasets import load_wuthrich_merz
 
 RTOL = 1e-12
@@ -102,8 +103,8 @@ def test_as_of_predicts_the_cells_that_were_observed_since(taylor_ashe):
         cl.predict(X, as_of=8)
 
 
-@pytest.mark.parametrize("as_of", [10, 11, 10**9])
-def test_as_of_from_the_latest_diagonal_on_is_the_default(taylor_ashe, as_of):
+@pytest.mark.parametrize("as_of", [10, np.int64(10)])
+def test_as_of_the_latest_diagonal_is_the_default(taylor_ashe, as_of):
     X, y = taylor_ashe
     cl = ChainLadder().fit(X, y)
     for total in (False, True):
@@ -119,10 +120,30 @@ def test_as_of_from_the_latest_diagonal_on_is_the_default(taylor_ashe, as_of):
     assert_allclose(cl.predict(X, as_of=as_of), y, rtol=0)
 
 
+@pytest.mark.parametrize("as_of", [11, 10**9])
+def test_as_of_after_the_training_data(taylor_ashe, as_of):
+    """A calendar period in another unit must not pass as the default."""
+    X, y = taylor_ashe
+    cl = ChainLadder().fit(X, y)
+    match = (
+        f"as_of={as_of} is after the latest calendar period of the training "
+        "data, 10.*later diagonal are given with the argument latest"
+    )
+    for predict in (cl.predict_ultimate, cl.predict_development, cl.predict_cashflow):
+        with pytest.raises(ValueError, match=match):
+            predict(as_of=as_of)
+    with pytest.raises(ValueError, match=match):
+        cl.predict(X, as_of=as_of)
+
+
 def test_as_of_has_no_standard_errors(taylor_ashe):
     X, y = taylor_ashe
     cl = ChainLadder().fit(X, y)
-    match = "Standard errors are not available with as_of=9"
+    # The formulas would overstate the error, not understate it.
+    match = (
+        "Standard errors are not available with as_of=9. The formulas assume "
+        "that the predicted cells are not part of the estimation.*overstate"
+    )
     for predict in (
         lambda: cl.predict_ultimate(as_of=9, return_std=True),
         lambda: cl.predict_ultimate(as_of=9, return_std=True, total=True),
@@ -175,6 +196,46 @@ def test_as_of_is_one_calendar_period_for_all_groups(two_lobs):
     assert_frame_equal(
         cl.predict_development(as_of=2005), expected.predict_development()
     )
+
+
+def test_as_of_with_groups_that_start_at_different_lags(two_lobs):
+    X, y, _ = two_lobs
+    # Motor is known from lag 4 on only, and both lobs get the same calendar.
+    keep = ((X["lob"] == "mortgage") | (X["dev"] >= 4)).to_numpy()
+    X = X.filter(keep).with_columns(
+        origin=pl.when(lob="mortgage").then(pl.col("origin") - 2000).otherwise("origin")
+    )
+    y = y.filter(keep)
+    cl = ChainLadder(group_by="lob").fit(X, y)
+    # The calendar period counts from the first lag of all groups.
+    position = (X["origin"] + X["dev"] - 1).to_numpy()
+    for as_of in (6, 8):
+        old = position <= as_of
+        expected = with_fitted_factors(cl, X.filter(old), y.filter(old))
+        assert_frame_equal(
+            cl.predict_ultimate(as_of=as_of), expected.predict_ultimate()
+        )
+        assert_frame_equal(
+            cl.predict_development(as_of=as_of), expected.predict_development()
+        )
+    motor = cl.predict_ultimate(as_of=6).filter(lob="motor")
+    assert motor.select("origin", "latest_dev").rows() == [(1, 6), (2, 5), (3, 4)]
+    # A given cell has to lie within the lags of its own group.
+    latest = pl.DataFrame(
+        {
+            "lob": ["motor", "mortgage"],
+            "origin": [9, 9],
+            "latest_dev": [3, 3],
+            "latest": [1e6, 1e6],
+        }
+    )
+    match = (
+        "before the first development lag of the training data.*\n"
+        "  {'lob': 'motor', 'origin': 9, 'latest_dev': 3, 'first_dev': 4}$"
+    )
+    with pytest.raises(ValueError, match=match):
+        cl.predict_ultimate(latest=latest)
+    assert cl.predict_ultimate(latest=latest.tail(1)).height == 1
 
 
 def test_as_of_with_origin_years_and_development_quarters():
@@ -439,36 +500,66 @@ def test_latest_with_other_values_and_origin_periods(taylor_ashe):
 
 
 @pytest.mark.parametrize("tail", [None, 1.05])
-def test_latest_beyond_the_end_of_development_is_fully_developed(taylor_ashe, tail):
+def test_latest_beyond_the_last_lag_raises(taylor_ashe, tail):
+    """The model knows nothing about the development after its last lag."""
     X, y = taylor_ashe
     cl = ChainLadder(tail=tail).fit(X, y)
-    end = 10 if tail is None else 11
     latest = pl.DataFrame(
-        {
-            "origin": [1, 2, 3, 4],
-            "latest_dev": [end - 1, end, end + 1, end + 5],
-            "latest": [4e6] * 4,
-        }
+        {"origin": [1, 2, 3, 4], "latest_dev": [9, 10, 11, 15], "latest": [4e6] * 4}
     )
-    result = cl.predict_ultimate(latest=latest)
-    last_factor = cl.factors_.filter(dev=end)["f"].item()
-    assert_allclose(result["ultimate"], [4e6 * last_factor, 4e6, 4e6, 4e6], rtol=RTOL)
-    assert result["reserve"][1:].to_list() == [0.0] * 3
+    # The lag of a tail is no lag of a cell.
+    match = (
+        "beyond the last development lag of the model, 'last_dev'.*\n"
+        "  {'origin': 3, 'latest_dev': 11, 'last_dev': 10}\n"
+        "  {'origin': 4, 'latest_dev': 15, 'last_dev': 10}\n"
+        "Give such an origin period at the last lag"
+    )
+    for predict in (cl.predict_ultimate, cl.predict_development, cl.predict_cashflow):
+        with pytest.raises(ValueError, match=match):
+            predict(latest=latest)
+    with pytest.raises(ValueError, match=match):
+        cl.predict(X, latest=latest)
+
+    # At the last lag, only the tail is left.
+    at_the_end = latest.with_columns(pl.col("latest_dev").clip(upper_bound=10))
+    result = cl.predict_ultimate(latest=at_the_end)
+    f10 = cl.factors_.filter(dev=10)["f"].item()
+    factor = 1.0 if tail is None else tail
+    assert_allclose(result["ultimate"], 4e6 * factor * np.array([f10, 1, 1, 1]))
     if tail is None:
         # A tail has no standard error.
-        std = cl.predict_ultimate(latest=latest, return_std=True)["std"]
+        assert result["reserve"][1:].to_list() == [0.0] * 3
+        std = cl.predict_ultimate(latest=at_the_end, return_std=True)["std"]
         assert std[0] > 0
         assert std[1:].to_list() == [0.0] * 3
-    development = cl.predict_development(latest=latest)
-    assert development.filter(~pl.col("observed")).select("origin", "dev").rows() == [
-        (1, end)
-    ]
-    assert cl.predict_cashflow(latest=latest).height == 1
-    # The share developed of Bornhuetter-Ferguson is 1 there.
+    development = cl.predict_development(latest=at_the_end)
+    n_future = 1 if tail is None else 5
+    assert development.filter(~pl.col("observed")).height == n_future
+    # The share developed of Bornhuetter-Ferguson is that of the last lag.
     prior = pl.DataFrame({"origin": [1, 2, 3, 4], "prior": [5e6] * 4})
     bf = BornhuetterFerguson(ChainLadder(tail=tail), prior=prior).fit(X, y)
-    result = bf.predict_ultimate(latest=latest)
-    assert_allclose(result["reserve"], [5e6 * (1 - 1 / last_factor), 0, 0, 0])
+    with pytest.raises(ValueError, match=match):
+        bf.predict_ultimate(latest=latest)
+    result = bf.predict_ultimate(latest=at_the_end)
+    z = 1 / (factor * np.array([f10, 1, 1, 1]))
+    assert_allclose(result["reserve"], 5e6 * (1 - z), atol=1e-6)
+
+
+def test_latest_within_given_factors_beyond_the_training_data(taylor_ashe):
+    X, y = taylor_ashe
+    factors = pl.DataFrame({"dev": [11, 12], "f": [1.02, 1.01]})
+    cl = ChainLadder(factors=factors, tail=1.005).fit(X, y)
+    assert cl.factors_.filter(source="tail")["dev"].item() == 13
+    latest = pl.DataFrame(
+        {"origin": [1, 2], "latest_dev": [11, 12], "latest": [4e6] * 2}
+    )
+    result = cl.predict_ultimate(latest=latest)
+    assert_allclose(result["ultimate"], [4e6 * 1.01 * 1.005, 4e6 * 1.005], rtol=RTOL)
+    match = "beyond the last development lag.*\n.*'latest_dev': 13, 'last_dev': 12}"
+    with pytest.raises(ValueError, match=match):
+        cl.predict_ultimate(
+            latest=latest.with_columns(latest_dev=pl.col("origin") + 11)
+        )
 
 
 def test_latest_from_a_later_diagonal_than_the_training_data(taylor_ashe):
@@ -479,14 +570,63 @@ def test_latest_from_a_later_diagonal_than_the_training_data(taylor_ashe):
     assert cl.factors_["dev"].max() == 9
     today = X.with_columns(latest=y).filter(calendar(X) == 10)
     latest = today.rename({"dev": "latest_dev"})
+    # The first origin period has passed the last lag of the model.
+    match = "beyond the last development lag.*\n  {'origin': 1, 'latest_dev': 10, 'la"
+    with pytest.raises(ValueError, match=match):
+        cl.predict_ultimate(latest=latest)
+    latest = latest.with_columns(pl.col("latest_dev").clip(upper_bound=9))
     result = cl.predict_ultimate(latest=latest)
-    # The first origin period is beyond the last lag with a factor, and the
-    # last one is new.
+    # The last origin period is new.
     assert result["origin"].to_list() == list(range(1, 11))
-    product = products(cl.factors_, [min(dev, 9) for dev in range(10, 0, -1)], end=9)
-    assert product[0] == 1.0
+    product = products(cl.factors_, result["latest_dev"], end=9)
+    assert product[0] == product[1] == 1.0
     assert_allclose(result["ultimate"], result["latest"] * product, rtol=RTOL)
-    assert result["reserve"][0] == 0
+    assert result["reserve"][:2].to_list() == [0.0, 0.0]
+
+
+def test_increment_of_a_given_cell(taylor_ashe):
+    """Nothing is known about the lags before a given cell."""
+    X, y = taylor_ashe
+    cl = ChainLadder().fit(X, y)
+    latest = pl.DataFrame(
+        {"origin": [2, 10, 11], "latest_dev": [3, 1, 1], "latest": [2e6, 3e5, 4e5]}
+    )
+    development = cl.predict_development(latest=latest)
+    given = development.filter("observed")
+    assert given["cumulative"].to_list() == [2e6, 3e5, 4e5]
+    # At the first lag, the increment is the value.
+    assert given["incremental"].to_list() == [None, 3e5, 4e5]
+    future = development.filter(~pl.col("observed"))
+    assert future["incremental"].null_count() == 0
+    reserve = cl.predict_ultimate(latest=latest)["reserve"].sum()
+    assert future["incremental"].sum() == pytest.approx(reserve, rel=RTOL)
+    # The training data and as_of have the cells before.
+    for kwargs in ({}, {"as_of": 8}):
+        assert cl.predict_development(**kwargs)["incremental"].null_count() == 0
+
+
+@pytest.mark.parametrize("value", [0.0, -1e5])
+def test_latest_that_is_not_positive(taylor_ashe, value):
+    X, y = taylor_ashe
+    cl = ChainLadder().fit(X, y)
+    latest = cl.latest_.with_columns(
+        latest=pl.when(origin=10).then(value).otherwise("latest")
+    )
+    result = cl.predict_ultimate(latest=latest, return_std=True)
+    f = products(cl.factors_, [1], end=10)[0]
+    assert result["ultimate"][-1] == pytest.approx(value * f)
+    # The variance of the model says nothing about such an origin period.
+    assert result["std"][:-1].is_finite().all()
+    assert np.isnan(result["std"][-1])
+    total = cl.predict_ultimate(latest=latest, return_std=True, total=True)
+    if value == 0:
+        # The total leaves it out.
+        others = cl.predict_ultimate(
+            latest=latest.filter(pl.col("origin") < 10), return_std=True, total=True
+        )
+        assert total["std"].item() == others["std"].item()
+    else:
+        assert np.isnan(total["std"].item())
 
 
 def test_latest_keeps_a_decimal(taylor_ashe):
@@ -579,6 +719,55 @@ def test_invalid_latest(taylor_ashe, latest, error, match):
         cl.predict(X, latest=latest)
 
 
+@pytest.mark.parametrize(
+    ("origin", "latest_dev", "match"),
+    [
+        (10, -(10**15), "before the first development lag of the training data"),
+        (
+            10,
+            0,
+            "before the first development lag.*\n.*'latest_dev': 0, 'first_dev': 1",
+        ),
+        (10, 10**15, "beyond the last development lag of the model"),
+        (2**62, 1, "columns 'origin' and 'dev' of latest are too large"),
+        (-(2**62), 1, "columns 'origin' and 'dev' of latest are too large"),
+    ],
+)
+def test_latest_out_of_the_range_of_the_keys(taylor_ashe, origin, latest_dev, match):
+    X, y = taylor_ashe
+    cl = ChainLadder().fit(X, y)
+    latest = pl.DataFrame(
+        {"origin": [origin], "latest_dev": [latest_dev], "latest": [1e6]}
+    )
+    for predict in (cl.predict_ultimate, cl.predict_development, cl.predict_cashflow):
+        with pytest.raises(ValueError, match=match):
+            predict(latest=latest)
+
+
+@pytest.mark.parametrize("training", [pl.String, pl.Categorical, "enum"])
+@pytest.mark.parametrize("given", [pl.String, pl.Categorical, "enum"])
+def test_latest_with_another_string_type_of_the_groups(two_lobs, training, given):
+    X, y, _ = two_lobs
+    lobs = pl.Enum(["motor", "mortgage"])
+    training = lobs if training == "enum" else training
+    cl = ChainLadder(group_by="lob").fit(
+        X.with_columns(pl.col("lob").cast(training)), y
+    )
+    latest = cl.latest_.cast({"lob": pl.String})
+    known = latest.cast({"lob": lobs if given == "enum" else given})
+    result = cl.predict_ultimate(latest=known)
+    assert result.schema["lob"] == training
+    assert_frame_equal(result, cl.predict_ultimate())
+    # A group that the type of the training data cannot hold is unknown too.
+    more = pl.Enum(["motor", "mortgage", "liability"]) if given == "enum" else given
+    unknown = pl.concat(
+        [latest, latest.head(1).with_columns(lob=pl.lit("liability"))]
+    ).cast({"lob": more})
+    match = "groups that are not in the training data.*\n  {'lob': 'liability'}$"
+    with pytest.raises(ValueError, match=match):
+        cl.predict_ultimate(latest=unknown)
+
+
 def test_latest_of_an_unknown_group(two_lobs):
     X, y, _ = two_lobs
     cl = ChainLadder(group_by="lob").fit(X, y)
@@ -599,13 +788,11 @@ def test_latest_of_an_unknown_group(two_lobs):
     assert result.select("lob", "origin").rows() == [("motor", 10)]
 
 
-def test_lag_before_the_first_factor(taylor_ashe):
-    X, y = taylor_ashe
-    cl = ChainLadder().fit(X, y)
-    latest = pl.DataFrame({"origin": [10], "latest_dev": [0], "latest": [1e5]})
-    match = r"has none or it cannot be estimated.*:\n  {'dev': 1}"
-    with pytest.raises(ValueError, match=match):
-        cl.predict_ultimate(latest=latest)
+def test_start_is_no_value():
+    """Two starts are not compared by their frames, which has no truth value."""
+    frame = pl.DataFrame({"origin": [1]})
+    start = Start(cells=frame, latest=frame)
+    assert start != Start(cells=frame, latest=frame)
 
 
 def test_as_of_and_latest_exclude_each_other(taylor_ashe):
@@ -747,6 +934,232 @@ def test_bornhuetter_ferguson_predicts_the_origin_periods_with_a_prior(wuthrich_
         bf.predict(pl.DataFrame({"origin": [10], "dev": [5]}), latest=latest)
     total = bf.predict_ultimate(latest=latest.head(1), total=True)
     assert total["ultimate"].item() == pytest.approx(expected, rel=RTOL)
+
+
+# A later diagonal: every origin period one lag further, and a new one. The
+# first origin period stays at the last lag of the model.
+def later_diagonal(model, new_origin, claims):
+    """The cells one period after the training data of `model`."""
+    last = model.latest_["latest_dev"].max()
+    known = model.latest_.with_columns(
+        latest_dev=(pl.col("latest_dev") + 1).clip(upper_bound=last),
+        latest=pl.col("latest").cast(pl.Float64) * 1.05,
+    )
+    new = pl.DataFrame(
+        {"origin": [new_origin], "latest_dev": [0], "latest": [claims]},
+        schema=known.schema,
+    )
+    return pl.concat([known, new])
+
+
+@pytest.mark.parametrize("n_iter", [1, 2, 3])
+def test_bornhuetter_ferguson_with_the_prior_of_a_new_origin_period(
+    wuthrich_merz, n_iter
+):
+    """The frame latest brings the prior of an origin period that fit has not seen."""
+    X, y, prior = wuthrich_merz
+    bf = BornhuetterFerguson(ChainLadder(), prior=prior, n_iter=n_iter).fit(X, y)
+    latest = later_diagonal(bf, new_origin=10, claims=6e6)
+    # Without a prior, the new origin period is not predicted.
+    assert bf.predict_ultimate(latest=latest)["origin"].to_list() == list(range(10))
+    match = (
+        "sum over all origin periods of a triangle.*\n  {'origin': 10}\n.*"
+        "gets its prior from the column 'prior' of latest"
+    )
+    with pytest.raises(ValueError, match=match):
+        bf.predict_ultimate(latest=latest, total=True)
+    with pytest.raises(ValueError, match=match):
+        bf.predict_cashflow(latest=latest)
+
+    # Null keeps the prior of fit, a value takes its place.
+    given = [None] * 9 + [9e6, 12e6]
+    with_prior = latest.with_columns(prior=pl.Series(given, dtype=pl.Float64))
+    result = bf.predict_ultimate(latest=with_prior)
+    assert result["origin"].to_list() == list(range(11))
+    assert result.columns == ["origin", "latest_dev", "latest", "ultimate", "reserve"]
+    z = 1 / products(bf.estimator_.factors_, result["latest_dev"], end=9)
+    level = np.array([*prior["prior"].head(9), 9e6, 12e6])
+    for _ in range(n_iter):
+        level = result["latest"].to_numpy() + (1 - z) * level
+    assert_allclose(result["ultimate"], level, rtol=RTOL)
+
+    total = bf.predict_ultimate(latest=with_prior, total=True)
+    assert total["ultimate"].item() == pytest.approx(level.sum(), rel=RTOL)
+    cashflow = bf.predict_cashflow(latest=with_prior)
+    assert cashflow["incremental"].sum() == pytest.approx(
+        result["reserve"].sum(), rel=RTOL
+    )
+    cell = pl.DataFrame({"origin": [10], "dev": [9]})
+    assert_allclose(bf.predict(cell, latest=with_prior), level[-1], rtol=RTOL)
+    development = bf.predict_development(latest=with_prior)
+    assert development.filter(origin=10)["cumulative"][-1] == pytest.approx(level[-1])
+    # The fit stays as it is.
+    assert bf.prior_["origin"].to_list() == list(range(10))
+    assert_frame_equal(
+        bf.predict_ultimate(latest=bf.latest_.with_columns(prior=None)),
+        bf.predict_ultimate(),
+    )
+
+
+@pytest.mark.parametrize("loss_ratio", [0.7, "frame"])
+def test_loss_ratio_with_the_exposure_of_a_new_origin_period(wuthrich_merz, loss_ratio):
+    X, y, _ = wuthrich_merz
+    if loss_ratio == "frame":
+        # A row for an origin period that is yet to come.
+        loss_ratio = pl.DataFrame(
+            {"origin": range(11), "loss_ratio": [0.7] * 10 + [0.75]}
+        )
+        new_ratio = 0.75
+    else:
+        new_ratio = 0.7
+    prior = LossRatio(loss_ratio, exposure="premium")
+    bf = BornhuetterFerguson(ChainLadder(), prior=prior).fit(X, y)
+    latest = later_diagonal(bf, new_origin=10, claims=6e6)
+    assert bf.predict_ultimate(latest=latest)["origin"].to_list() == list(range(10))
+    match = "gets its prior from the column 'premium' of latest"
+    with pytest.raises(ValueError, match=match):
+        bf.predict_ultimate(latest=latest, total=True)
+
+    premium = [None] * 9 + [20e6, 16e6]
+    with_premium = latest.with_columns(premium=pl.Series(premium, dtype=pl.Float64))
+    result = bf.predict_ultimate(latest=with_premium)
+    z = 1 / products(bf.estimator_.factors_, result["latest_dev"], end=9)
+    # A given exposure takes the place of the one of fit, the loss ratio stays.
+    expected = np.array([*bf.prior_["prior"].head(9), 0.7 * 20e6, new_ratio * 16e6])
+    assert_allclose(
+        result["ultimate"], result["latest"] + (1 - z) * expected, rtol=RTOL
+    )
+    # A column with the name of a prior frame means nothing here.
+    ignored = latest.with_columns(prior=pl.lit(1e9))
+    assert_frame_equal(
+        bf.predict_ultimate(latest=ignored), bf.predict_ultimate(latest=latest)
+    )
+
+
+@pytest.mark.parametrize("decay", [1.0, 0.5, 0.0])
+def test_cape_cod_with_the_exposure_of_a_new_origin_period(wuthrich_merz, decay):
+    X, y, _ = wuthrich_merz
+    prior = CapeCod(exposure="premium", decay=decay)
+    cc = BornhuetterFerguson(ChainLadder(), prior=prior).fit(X, y)
+    latest = later_diagonal(cc, new_origin=10, claims=6e6).with_columns(
+        premium=pl.Series([None] * 10 + [16e6], dtype=pl.Float64)
+    )
+    result = cc.predict_ultimate(latest=latest)
+    if decay == 0:
+        # Only the origin period itself counts, and it is not in the fit.
+        assert result["origin"].to_list() == list(range(10))
+        return
+    # The loss ratio is the estimate of fit for this origin period: the
+    # training data, weighted by the distance to it.
+    weight = decay ** (10 - np.arange(10))
+    claims = cc.latest_["latest"].to_numpy()
+    used_up = (cc.prior_["developed"] * cc.prior_["exposure"]).to_numpy()
+    kappa = (weight @ claims) / (weight @ used_up)
+    if decay == 1:
+        assert kappa == pytest.approx(cc.prior_["loss_ratio"][0], rel=RTOL)
+    z = 1 / products(cc.estimator_.factors_, [0], end=9)[0]
+    assert result["ultimate"][-1] == pytest.approx(
+        6e6 + (1 - z) * kappa * 16e6, rel=RTOL
+    )
+    # The origin periods of the training data keep their prior.
+    known = cc.predict_ultimate(latest=latest.head(10))
+    assert_frame_equal(result.head(10), known)
+
+
+@pytest.mark.parametrize(
+    ("prior", "column", "values", "error", "match"),
+    [
+        (
+            "frame",
+            "prior",
+            [-1.0, 1e6],
+            ValueError,
+            "'prior' of latest must have non-n",
+        ),
+        ("frame", "prior", [1e6, float("inf")], ValueError, "non-negative finite"),
+        ("frame", "prior", ["a", "b"], TypeError, "'prior' of latest must be numeric"),
+        (
+            "ratio",
+            "premium",
+            [0.0, 1e6],
+            ValueError,
+            "'premium' of latest must have po",
+        ),
+        ("ratio", "premium", [float("nan"), 1e6], ValueError, "positive finite values"),
+        (
+            "ratio",
+            "premium",
+            [True, False],
+            TypeError,
+            "'premium' of latest must be nu",
+        ),
+    ],
+)
+def test_invalid_prior_of_given_cells(
+    wuthrich_merz, prior, column, values, error, match
+):
+    X, y, frame = wuthrich_merz
+    prior = frame if prior == "frame" else LossRatio(0.7, exposure="premium")
+    bf = BornhuetterFerguson(ChainLadder(), prior=prior).fit(X, y)
+    latest = bf.latest_.tail(2).with_columns(pl.Series(column, values))
+    for predict in (bf.predict_ultimate, bf.predict_development, bf.predict_cashflow):
+        with pytest.raises(error, match=match):
+            predict(latest=latest)
+    # A prior of zero is one: nothing is expected any more.
+    if column == "prior":
+        zero = bf.latest_.tail(2).with_columns(prior=0.0)
+        assert bf.predict_ultimate(latest=zero)["reserve"].to_list() == [0.0, 0.0]
+
+
+def test_bornhuetter_ferguson_with_groups(two_lobs):
+    X, y, prior = two_lobs
+    motor = prior.filter(lob="motor")
+    bf = BornhuetterFerguson(ChainLadder(group_by="lob"), prior=motor, n_iter=2)
+    bf.fit(X, y)
+    # A group without any prior is left out as a whole.
+    assert bf.predict_ultimate(as_of=8, total=True)["lob"].to_list() == ["motor"]
+    assert bf.predict_cashflow(as_of=2005)["lob"].unique().to_list() == ["motor"]
+    old = (X["lob"] == "motor") & (X["origin"] + X["dev"] - 1 <= 8)
+    fixed = with_fitted_factors(bf.estimator_, X.filter(old), y.filter(old))
+    expected = BornhuetterFerguson(
+        ChainLadder(group_by="lob", factors=fixed.factors), prior=motor, n_iter=2
+    ).fit(X.filter(old), y.filter(old))
+    assert_frame_equal(bf.predict_ultimate(as_of=8), expected.predict_ultimate())
+
+    # If no origin period at all has a prior, there is no sum, with groups
+    # as without.
+    mortgage = bf.latest_.filter(lob="mortgage")
+    assert bf.predict_ultimate(latest=mortgage).height == 0
+    match = "sum over all origin periods.*\n  {'lob': 'mortgage', 'origin': 2001}"
+    with pytest.raises(ValueError, match=match):
+        bf.predict_ultimate(latest=mortgage, total=True)
+    with pytest.raises(ValueError, match=match):
+        bf.predict_cashflow(latest=mortgage)
+    # The prior of given cells belongs to their group.
+    given = mortgage.with_columns(prior=3e6)
+    result = bf.predict_ultimate(latest=given, total=True)
+    assert result["lob"].to_list() == ["mortgage"]
+    no_value = pl.lit(None, dtype=pl.Float64)
+    both = pl.concat(
+        [bf.latest_.filter(lob="motor").with_columns(prior=no_value), given]
+    )
+    assert_frame_equal(
+        bf.predict_ultimate(latest=both, total=True).filter(lob="mortgage"), result
+    )
+
+
+def test_parameters_changed_after_fit_do_not_change_the_prediction(wuthrich_merz):
+    X, y, _ = wuthrich_merz
+    prior = LossRatio(0.7, exposure="premium")
+    bf = BornhuetterFerguson(ChainLadder(), prior=prior, n_iter=2).fit(X, y)
+    latest = later_diagonal(bf, new_origin=10, claims=6e6).with_columns(
+        premium=pl.Series([None] * 10 + [16e6], dtype=pl.Float64)
+    )
+    before = (bf.predict_ultimate(), bf.predict_ultimate(latest=latest))
+    bf.set_params(n_iter=1)
+    prior.set_params(loss_ratio=0.9, exposure="other")
+    assert_frame_equal(bf.predict_ultimate(), before[0])
+    assert_frame_equal(bf.predict_ultimate(latest=latest), before[1])
 
 
 def test_bornhuetter_ferguson_start_does_not_change_the_end_of_development(

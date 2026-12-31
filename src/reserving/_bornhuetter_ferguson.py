@@ -10,13 +10,13 @@ from sklearn.base import clone
 
 from reserving._base import BaseDevelopmentEstimator, Start
 from reserving._keys import Keys
-from reserving._prior import BasePrior, check_origin_values, exposure_per_origin
-from reserving._projection import (
-    Projection,
-    last_observed_lag,
-    project_direct,
-    share_developed,
+from reserving._prior import (
+    BasePrior,
+    check_given_values,
+    check_origin_values,
+    exposure_per_origin,
 )
+from reserving._projection import Projection, project_direct, share_developed
 from reserving._utils import aggregate, describe_rows, is_integer, join
 
 
@@ -63,7 +63,8 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
           `prior` with values that are not negative. If it has group columns, a
           value applies to these groups, otherwise to all. Rows of origin
           periods that are not in the training data are ignored, but have to
-          be valid.
+          be valid. The prior of a new origin period is given together with
+          its cell, see the Notes.
         - [`LossRatio`][reserving.LossRatio] is an exposure column of `X`, e.g.
           the premium, times a given loss ratio.
         - [`CapeCod`][reserving.CapeCod] is an exposure column of `X` times a
@@ -151,8 +152,19 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
     from other cells than the latest ones. The factors, the priors and the
     loss ratio of [`CapeCod`][reserving.CapeCod] stay as fitted. The latest
     value and the share developed are those of the cells to start from, and
-    the iterations are applied to them. An origin period that is not in the
-    training data has no prior and is not predicted.
+    the iterations are applied to them.
+
+    The frame `latest` may bring what `fit` took from the prior, in one more
+    column: `prior` if the prior is a frame, or the exposure column if it is
+    a [`LossRatio`][reserving.LossRatio] or a [`CapeCod`][reserving.CapeCod].
+    Where the column has a value, it takes the place of the prior or of the
+    exposure of `fit`, also for an origin period of the training data. Null
+    keeps what `fit` has determined. This is how an origin period that is not
+    in the training data gets its prior, e.g. the new year in a valuation
+    during the year. With an exposure, its prior is the exposure times the
+    loss ratio of `fit`: the given number, the row of the frame, or the
+    estimate of Cape Cod for this origin period. Without the column, or with
+    null, a new origin period has no prior and is not predicted.
 
     **Backtesting** with [`DiagonalSplit`][reserving.DiagonalSplit] needs a
     prior for every origin period that is tested, so a prior for the latest
@@ -268,17 +280,8 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
         # Without the warning about latest values that are not positive.
         estimator = clone(self.estimator)._fit_pattern(X, y, sample_weight)
         keys = estimator._keys()
-        latest = estimator.latest_.sort(keys.series)
-        origins = join(
-            latest.with_columns(pl.col("latest").cast(pl.Float64)),
-            share_developed(
-                latest,
-                estimator._pattern(),
-                keys,
-                observed_end=last_observed_lag(estimator.cells_, keys),
-            ),
-            on=keys.series,
-        )
+        origins = self._with_share_developed(estimator, estimator.latest_)
+        prior = None
         if isinstance(self.prior, pl.DataFrame):
             given = check_origin_values(self.prior, keys, origins, column="prior")
             origins = join(origins, given, on=keys.series).with_columns(
@@ -286,9 +289,11 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
                 loss_ratio=pl.lit(None, dtype=pl.Float64),
             )
         else:
-            exposure = exposure_per_origin(X, self.prior.exposure, keys)
+            # A prediction from given cells asks it for further loss ratios.
+            prior = clone(self.prior)
+            exposure = exposure_per_origin(X, prior.exposure, keys)
             origins = join(origins, exposure, on=keys.series)
-            loss_ratio = self.prior._loss_ratio(origins, keys)
+            loss_ratio = prior._loss_ratio(origins, origins, keys)
             origins = join(origins, loss_ratio, on=keys.series).with_columns(
                 prior=pl.col("exposure") * pl.col("loss_ratio")
             )
@@ -305,12 +310,36 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
         self.prior_ = origins.select(
             *keys.series, "exposure", "loss_ratio", "prior", "developed"
         )
-        # The iterations are applied by the predict methods, which may start
-        # from other cells than the latest ones.
+        # The predict methods apply the prior and the iterations, because
+        # they may start from other cells than the latest ones.
+        self._prior_ = prior
         self._n_iter_ = n_iter
         self.cells_ = estimator.cells_
         self.latest_ = estimator.latest_
         return self
+
+    @staticmethod
+    def _with_share_developed(
+        estimator: BaseDevelopmentEstimator, latest: pl.DataFrame
+    ) -> pl.DataFrame:
+        """Cells to start from with their share developed.
+
+        Returns
+        -------
+        polars.DataFrame
+            The rows of `latest`, sorted, with `latest` in Float64 and the
+            columns `developed` and `_missing_dev` of `share_developed`.
+        """
+        keys = estimator._keys()
+        latest = latest.sort(keys.series)
+        shares = share_developed(
+            latest, estimator._pattern(), keys, training_end=estimator._training_end()
+        )
+        return join(
+            latest.with_columns(pl.col("latest").cast(pl.Float64)),
+            shares,
+            on=keys.series,
+        )
 
     def _check_params(self) -> int:
         """Validate the parameters and return the number of iterations."""
@@ -350,6 +379,80 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
     # ------------------------------------------------------------------
     # Prediction
     # ------------------------------------------------------------------
+    def _last_lags(self) -> pl.DataFrame:
+        return self.estimator_._last_lags()
+
+    def _given(self) -> tuple[str, str]:
+        """The column of given cells with the prior or with the exposure.
+
+        Returns
+        -------
+        tuple of str
+            The name of the column in the argument `latest` and its name in
+            `Start.latest`.
+        """
+        if self._prior_ is None:
+            return "prior", "_prior"
+        return self._prior_.exposure, "_exposure"
+
+    def _latest_extra(self, latest: pl.DataFrame) -> pl.DataFrame | None:
+        keys = self._keys()
+        column, name = self._given()
+        if column not in latest.columns or column in ("latest_dev", "latest"):
+            # The exposure column of fit may have any name but that of a key.
+            return None
+        values = check_given_values(
+            latest.select(*keys.series, column),
+            column,
+            positive=self._prior_ is not None,
+        )
+        return values.rename(name).to_frame()
+
+    def _priors(self, start: Start) -> pl.DataFrame:
+        """The prior of the origin periods of `start`.
+
+        The priors of `fit`, unless given cells bring their own prior or
+        exposure. The loss ratio is the one of `fit`. An origin period that
+        got none there, e.g. a new one, gets it from the prior of `fit`,
+        which estimates it from the training data.
+
+        Returns
+        -------
+        polars.DataFrame
+            The group columns, the origin column and `prior`, null if there
+            is none, in the order of `start.latest`.
+        """
+        keys = self._keys()
+        name = self._given()[1]
+        fitted = self.prior_.select(*keys.series, "exposure", "loss_ratio", "prior")
+        if name not in start.latest.columns:
+            origins = join(start.latest.select(keys.series), fitted, on=keys.series)
+            return origins.select(*keys.series, "prior")
+        origins = join(start.latest.select(*keys.series, name), fitted, on=keys.series)
+        if self._prior_ is None:
+            return origins.select(*keys.series, prior=pl.coalesce(name, "prior"))
+        origins = origins.with_columns(exposure=pl.coalesce(name, "exposure"))
+        targets = origins.filter(
+            pl.col("exposure").is_not_null() & pl.col("loss_ratio").is_null()
+        )
+        if targets.height > 0:
+            training = join(
+                self.latest_.select(
+                    *keys.series, pl.col("latest").cast(pl.Float64)
+                ).sort(keys.series),
+                self.prior_.select(*keys.series, "exposure", "developed"),
+                on=keys.series,
+            )
+            further = self._prior_._loss_ratio(
+                targets.select(*keys.series, "exposure"), training, keys
+            ).rename({"loss_ratio": "_loss_ratio"})
+            origins = join(origins, further, on=keys.series).with_columns(
+                loss_ratio=pl.coalesce("loss_ratio", "_loss_ratio")
+            )
+        return origins.select(
+            *keys.series, prior=pl.col("exposure") * pl.col("loss_ratio")
+        )
+
     def _origins(self, start: Start) -> pl.DataFrame:
         """What the projection needs per origin period of `start`.
 
@@ -358,26 +461,15 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
         polars.DataFrame
             The rows of `start.latest`, with `latest` in Float64, and
 
-            - `developed`, `_missing_dev`: the share developed at the cell to
-              start from, see `share_developed`,
+            - `_missing_dev`: the first lag without a usable factor after the
+              cell to start from, see `share_developed`,
             - `_level`: the amount that is spread over the future lags. It is
               the prior, or the ultimate of the previous iteration. It is
               null without a prior or without a share developed.
         """
         keys = self._keys()
-        pattern = self.estimator_._pattern()
-        latest = start.latest.sort(keys.series)
-        shares = share_developed(
-            latest, pattern, keys, observed_end=self._observed_end()
-        )
-        origins = join(
-            latest.with_columns(pl.col("latest").cast(pl.Float64)),
-            shares,
-            on=keys.series,
-        )
-        origins = join(
-            origins, self.prior_.select(*keys.series, "prior"), on=keys.series
-        )
+        origins = self._with_share_developed(self.estimator_, start.latest)
+        origins = join(origins, self._priors(start), on=keys.series)
         # Every further iteration takes the previous ultimate as its level.
         # A null, i.e. no prior or no share developed, is NaN in the arrays.
         claims = origins["latest"].to_numpy()
@@ -389,35 +481,36 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
             *keys.series,
             "latest_dev",
             "latest",
-            "developed",
             "_missing_dev",
             _level=pl.Series(level, dtype=pl.Float64).fill_nan(None),
         )
 
-    def _with_prior(self) -> pl.DataFrame:
-        """The origin periods of the training data that have a prior."""
+    def _with_prior(self, start: Start) -> pl.DataFrame:
+        """The origin periods of `start` that have a prior."""
         keys = self._keys()
-        return self.prior_.filter(pl.col("prior").is_not_null()).select(keys.series)
+        priors = self._priors(start)
+        return priors.filter(pl.col("prior").is_not_null()).select(keys.series)
 
     def _predicted(self, start: Start) -> pl.DataFrame:
         keys = self._keys()
-        return start.latest.join(self._with_prior(), on=keys.series, how="semi")
+        return start.latest.join(self._with_prior(start), on=keys.series, how="semi")
 
     def _check_predicted(
         self, start: Start, series: pl.DataFrame | None = None
     ) -> None:
         keys = self._keys()
-        # Also an origin period that is not in the training data has none.
+        # Also an origin period that is not in the training data may have none.
         without = start.latest.select(keys.series).join(
-            self._with_prior(), on=keys.series, how="anti"
+            self._with_prior(start), on=keys.series, how="anti"
         )
         if series is not None:
             without = without.join(series, on=keys.series, how="semi")
             what = "X contains cells of origin periods without a prior"
         else:
-            if keys.groups:
-                # A group without any prior is left out as a whole.
-                groups = self._predicted(start).select(keys.groups).unique()
+            groups = self._predicted(start).select(keys.groups).unique()
+            if keys.groups and groups.height > 0:
+                # A group without any prior is left out as a whole, unless
+                # nothing is left then.
                 without = without.join(groups, on=keys.groups, how="semi")
             what = (
                 "This prediction is a sum over all origin periods of a "
@@ -432,6 +525,12 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
             "The chain ladder prediction of all origin periods is available "
             "from the attribute estimator_."
         )
+        if not start.history:
+            column = self._given()[0]
+            msg += (
+                " An origin period that is not in the training data gets its "
+                f"prior from the column {column!r} of latest."
+            )
         raise ValueError(msg)
 
     def _check_complete(
@@ -487,7 +586,7 @@ class BornhuetterFerguson(BaseDevelopmentEstimator):
             self._origins(start),
             self.estimator_._pattern(),
             keys,
-            observed_end=self._observed_end(),
+            training_end=self._training_end(),
         )
         # An origin period without a prior has no level and is not predicted.
         cells = projection.cells.join(

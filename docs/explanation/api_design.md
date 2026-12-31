@@ -341,7 +341,7 @@ without estimating anything.
 | Argument | Starts from | Needs |
 |---|---|---|
 | `as_of` | The training cells up to a calendar period | `cells_` |
-| `latest` | Given cells, a frame like `latest_` | Nothing but the factors |
+| `latest` | Given cells, a frame like `latest_` | The factors and four facts about the training data: the types of the key columns, the groups, and the first and the last lag of every group |
 
 *Decided:*
 
@@ -350,23 +350,41 @@ without estimating anything.
   mistaken for a fit.
 - **`as_of` is a calendar period,** an integer in the unit of the `calendar`
   column. It is one value for all groups and does not depend on the numbering
-  of the lags, as a cell on the diagonal would.
+  of the lags, as a cell on the diagonal would. A period after the latest one
+  of the training data raises: it mostly is a period in another unit, and
+  the default would hide it.
 - **`latest` is a frame like `latest_`,** not `(X, y)` as in `fit`: `predict`
   takes no `y`, and its `X` are the cells to predict.
 - **The end of development is that of the training data.** It does not move
-  with the start. An origin period that is given beyond it is fully developed,
-  which every later diagonal needs for its oldest origin period.
-- **No standard errors with `as_of`,** because the factors are estimated with
-  the cells that are predicted. With `latest` they are available.
+  with the start.
+- **A given cell beyond the last lag of the model raises.** The model knows
+  nothing about the development after that lag. Counting such an origin period
+  as fully developed would hide a lag in another unit, and it would release a
+  tail after one period, because a tail is one step from the last lag. Every
+  later diagonal has such an origin period, its oldest one. It is given at the
+  last lag, where only the tail is applied to its value. This is strict on
+  purpose: an error can become a rule later, a silent rule cannot become an
+  error.
+- **No standard errors with `as_of`.** The formulas assume that the predicted
+  cells are not part of the estimation, and would overstate the error. With
+  `latest` they are available. They hold for cells that the factors are not
+  estimated from, which the package cannot check.
+- **Given cells bring the prior of Bornhuetter-Ferguson** ([§13]) in one
+  more column of `latest`: the prior, or the exposure for `LossRatio` and
+  `CapeCod`. This is how an origin period gets a prior that begins after the
+  fit, e.g. the new year in a valuation during the year. The loss ratio stays
+  the one of `fit`.
 - **Internally, both resolve to one object** with the cells to start from. The
-  `predict` methods and the hooks of the estimators only see this object.
+  `predict` methods and the hooks of the estimators only see this object. An
+  estimator names the further columns that it takes from given cells.
 
 *Open:*
 
 - **Dates.** The package has integer periods only. `as_of` could take a date
   once origin periods can be dates.
 - **A model without its training data** ([§16]) predicts with `latest`. It then
-  has to store the first development lag, which the calendar period needs.
+  has to store the four facts of the table above. Three methods of the base
+  class are the only ones that read them from `cells_`.
 
 ## 8. Selection, weights and overrides
 
@@ -1058,85 +1076,90 @@ latest diagonal, `last_n`, the column `calendar` of `predict_development` and
 company, line of business or measure ([§14]). Factors are estimated per group,
 in one polars query for all groups. All output frames carry the group columns.
 
-**Edge cases** fail loudly instead of being repaired silently:
+**Edge cases** fail loudly instead of being repaired silently. The list is
+long, so it is folded:
 
-- a previous value that is negative: error that names the cells, unless their
-  weight is 0 or the factor of the lag is given by `factors`;
-- a previous value of zero: a link from zero to zero is not used. For
-  a link from zero to another value, the factor is the limit of a previous
-  value that tends to zero: the link enters it for $\alpha = 1$, has no
-  influence for $\alpha > 1$, and is an error for $\alpha < 1$, where the limit
-  is infinite. $\hat\sigma_j$ has no finite limit for $\alpha < 2$, so it
-  follows a rule: the link enters it only for $\alpha = 2$, where the variance
-  of the model does not depend on the previous value. `fit` warns and names the
-  cells, because the standard errors do not reflect claims that emerge from
-  zero, and because for $\alpha > 1$ the claims that follow a zero are not in
-  the factor. Three alternatives were rejected. An error for every such link,
-  as in version 0.1, leaves the user no choice but to exclude it. Excluding it
-  leaves the claims that follow a zero out of the factor. A small constant in
-  place of the zero, as in Richman & Wüthrich (2026), gives the limit of the
-  factor up to an arbitrary number, makes $\hat\sigma_j$ depend on this number
-  without bound, and is only needed where no closed form exists ([§12]). For
-  $\alpha > 2$, the link is left out of $\hat\sigma_j$ although the limit
-  would count it as a link without error: the conservative choice;
-- a rounding error of zero: zero. Cumulative claims are sums of amounts that
-  may cancel, which leaves values like 5.6e-17 in floating point arithmetic.
-  As the start of a link they inflate $\hat\sigma_j$ without bound. The dtype
-  tells what a rounding error is: a value of `y` counts as zero if its absolute
-  value is at most 100 times the machine epsilon of its dtype, relative to the
-  largest absolute value of its group. Sums that cancel are a few epsilons off,
-  and no real amount is that small relative to the triangle: the limit is
-  2.2e-14 for Float64 and 1.2e-5 for Float32. Integer and decimal dtypes are
-  exact, so there only zero is zero. The limit is relative, so the unit of the
-  data does not matter, and it is no parameter;
-- a value of null in `y`: the value of the cell is unknown. The rows keep
-  defining the shape of the triangle, and the values say what is known. A link
-  needs both of its values, so the links into and out of the cell are left
-  out. This is not a weight of 0, which belongs to one link and keeps the
-  value. An origin period is projected from its latest known value, which is
-  what `latest_` holds, and the reserve is the ultimate minus this value, so
-  that latest value plus reserve stays the ultimate. A cell before it is not
-  predicted: the forward projection would ignore the later values of the
-  origin period, and a number can be added later, but not changed. The end
-  of development follows from the rows, so an unknown value at the last lag
-  does not end it earlier. `fit` warns and names the cells, because a null
-  from a join or pivot mostly stands for a period without claims. Three
-  cases raise: a null after the latest diagonal with a known value of its
-  group, which is what the future cells of an unpivoted wide triangle look
-  like; an origin period without any known value; and NaN, which is the
-  result of an invalid computation and only looks like a missing value. A
-  missing row stays an error, so null is the only way to declare a value as
-  unknown. For the same reason, `to_cumulative` refuses a null increment, and
-  `to_incremental` returns null for the two increments next to an unknown
-  value instead of taking it as zero;
-- the dtype of `y`: the estimation runs in Float64, whatever the dtype. A
-  decimal `y` is exact and stays as it is in `cells_` and `latest_`, and so in
-  the column `latest` of `predict_ultimate`: the observed claims and their
-  totals agree with the ledger. Predicted values are Float64. Float32 is
-  converted and discouraged in the documentation: it has no advantage for
-  data as small as a triangle;
-- a lag without any link with positive weight that starts from a positive
-  value: no factor, and an error when a
-  prediction needs it. The end of development is the later of the last lag of
-  the training cells and the last lag with a factor, so this includes the last
-  lags.
-  `predict(X)` only fails for the cells of `X` that need the missing factor,
-  the methods without `X` fail if any origin needs it;
-- a group without any factor at all: error in `fit`, because every prediction
-  would silently equal the latest observed value. `triangle_summary` lists such
-  groups beforehand, with `n_factors` of 0;
-- a latest value that is zero or negative: warning in `fit`. Chain ladder
-  develops it by multiplication, so the ultimate is zero or negative. Its
-  standard error is NaN, because the variance of the model says nothing about
-  it. The standard error of the total of a group leaves out the origin periods
-  at zero, as their ultimate adds nothing to the total either. A NaN there
-  would deny the total to every triangle with a young origin period without
-  claims. Below zero, the total stays NaN. A parameter can later offer other
-  choices;
-- key columns of `X` at prediction time, or of `factors`, with another type
-  than in the training data: converted only between integer types and between
-  string types, an error otherwise. A group 1.7 is not the group 1;
-- an origin in `X` at prediction time that was not in the training data: error.
+??? note "Edge cases and how they are handled"
+
+    - a previous value that is negative: error that names the cells, unless their
+      weight is 0 or the factor of the lag is given by `factors`;
+    - a previous value of zero: a link from zero to zero is not used. For
+      a link from zero to another value, the factor is the limit of a previous
+      value that tends to zero: the link enters it for $\alpha = 1$, has no
+      influence for $\alpha > 1$, and is an error for $\alpha < 1$, where the limit
+      is infinite. $\hat\sigma_j$ has no finite limit for $\alpha < 2$, so it
+      follows a rule: the link enters it only for $\alpha = 2$, where the variance
+      of the model does not depend on the previous value. `fit` warns and names the
+      cells, because the standard errors do not reflect claims that emerge from
+      zero, and because for $\alpha > 1$ the claims that follow a zero are not in
+      the factor. Three alternatives were rejected. An error for every such link,
+      as in version 0.1, leaves the user no choice but to exclude it. Excluding it
+      leaves the claims that follow a zero out of the factor. A small constant in
+      place of the zero, as in Richman & Wüthrich (2026), gives the limit of the
+      factor up to an arbitrary number, makes $\hat\sigma_j$ depend on this number
+      without bound, and is only needed where no closed form exists ([§12]). For
+      $\alpha > 2$, the link is left out of $\hat\sigma_j$ although the limit
+      would count it as a link without error: the conservative choice;
+    - a rounding error of zero: zero. Cumulative claims are sums of amounts that
+      may cancel, which leaves values like 5.6e-17 in floating point arithmetic.
+      As the start of a link they inflate $\hat\sigma_j$ without bound. The dtype
+      tells what a rounding error is: a value of `y` counts as zero if its absolute
+      value is at most 100 times the machine epsilon of its dtype, relative to the
+      largest absolute value of its group. Sums that cancel are a few epsilons off,
+      and no real amount is that small relative to the triangle: the limit is
+      2.2e-14 for Float64 and 1.2e-5 for Float32. Integer and decimal dtypes are
+      exact, so there only zero is zero. The limit is relative, so the unit of the
+      data does not matter, and it is no parameter;
+    - a value of null in `y`: the value of the cell is unknown. The rows keep
+      defining the shape of the triangle, and the values say what is known. A link
+      needs both of its values, so the links into and out of the cell are left
+      out. This is not a weight of 0, which belongs to one link and keeps the
+      value. An origin period is projected from its latest known value, which is
+      what `latest_` holds, and the reserve is the ultimate minus this value, so
+      that latest value plus reserve stays the ultimate. A cell before it is not
+      predicted: the forward projection would ignore the later values of the
+      origin period, and a number can be added later, but not changed. The end
+      of development follows from the rows, so an unknown value at the last lag
+      does not end it earlier. `fit` warns and names the cells, because a null
+      from a join or pivot mostly stands for a period without claims. Three
+      cases raise: a null after the latest diagonal with a known value of its
+      group, which is what the future cells of an unpivoted wide triangle look
+      like; an origin period without any known value; and NaN, which is the
+      result of an invalid computation and only looks like a missing value. A
+      missing row stays an error, so null is the only way to declare a value as
+      unknown. For the same reason, `to_cumulative` refuses a null increment, and
+      `to_incremental` returns null for the two increments next to an unknown
+      value instead of taking it as zero;
+    - the dtype of `y`: the estimation runs in Float64, whatever the dtype. A
+      decimal `y` is exact and stays as it is in `cells_` and `latest_`, and so in
+      the column `latest` of `predict_ultimate`: the observed claims and their
+      totals agree with the ledger. Predicted values are Float64. Float32 is
+      converted and discouraged in the documentation: it has no advantage for
+      data as small as a triangle;
+    - a lag without any link with positive weight that starts from a positive
+      value: no factor, and an error when a
+      prediction needs it. The end of development is the later of the last lag of
+      the training cells and the last lag with a factor, so this includes the last
+      lags.
+      `predict(X)` only fails for the cells of `X` that need the missing factor,
+      the methods without `X` fail if any origin needs it;
+    - a group without any factor at all: error in `fit`, because every prediction
+      would silently equal the latest observed value. `triangle_summary` lists such
+      groups beforehand, with `n_factors` of 0;
+    - a latest value that is zero or negative: warning in `fit`. Chain ladder
+      develops it by multiplication, so the ultimate is zero or negative. Its
+      standard error is NaN, because the variance of the model says nothing about
+      it. The standard error of the total of a group leaves out the origin periods
+      at zero, as their ultimate adds nothing to the total either. A NaN there
+      would deny the total to every triangle with a young origin period without
+      claims. Below zero, the total stays NaN. A parameter can later offer other
+      choices;
+    - key columns of `X` at prediction time, or of `factors`, with another type
+      than in the training data: converted only between integer types and between
+      string types, an error otherwise. A group 1.7 is not the group 1;
+    - an origin in `X` at prediction time that was not in the training data: error;
+    - a cell of `latest` before the first or beyond the last development lag of
+      the model: error ([§7]).
 
 *Open:* consider a parameter that states the expected last lag. Today the end
 of development is derived from the data, as the later of the last lag of the

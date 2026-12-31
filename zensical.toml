@@ -90,5 +90,6 @@ admonition = {}
 attr_list = {}
 toc.permalink = true
 pymdownx.arithmatex.generic = true
+pymdownx.details = {}
 pymdownx.highlight = {}
 pymdownx.superfences = {}

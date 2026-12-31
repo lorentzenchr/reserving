@@ -31,7 +31,7 @@ from reserving._pattern import (
 from reserving._projection import Projection, project
 from reserving._smoothing import Smoother
 from reserving._tail import Tail
-from reserving._utils import describe_rows, is_integer, is_real
+from reserving._utils import aggregate, describe_rows, is_integer, is_real, join
 
 
 class ChainLadder(BaseDevelopmentEstimator):
@@ -617,13 +617,27 @@ class ChainLadder(BaseDevelopmentEstimator):
     def _pattern(self) -> pl.DataFrame:
         return self.factors_.select(*self._keys().lag, "f")
 
+    def _last_lags(self) -> pl.DataFrame:
+        # Given factors may reach beyond the training cells. The tail is one
+        # step after the last lag and no lag itself.
+        keys = self._keys()
+        factors = self.factors_.filter(
+            pl.col("f").is_not_null() & (pl.col("source") != "tail")
+        )
+        with_factor = aggregate(
+            factors, keys.groups, pl.col(keys.dev).max().alias("_factor_end")
+        )
+        return join(self._training_end(), with_factor, on=keys.groups).select(
+            *keys.groups, last_dev=pl.max_horizontal("last_dev", "_factor_end")
+        )
+
     def _project(self, start: Start, *, return_std: bool) -> Projection:
         keys = self._keys()
         return project(
             start.latest,
             self.factors_.select(*keys.lag, "f", "sigma", "se"),
             keys,
-            observed_end=self._observed_end(),
+            training_end=self._training_end(),
             alpha=float(self.alpha),
             return_std=return_std,
         )

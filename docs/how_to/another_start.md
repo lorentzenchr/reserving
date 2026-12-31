@@ -28,7 +28,8 @@ cl = rs.ChainLadder().fit(X, y)
 `as_of` is a calendar period in the unit of the column `calendar` of
 `predict_development`: `origin * origin_length` plus the number of lags since
 the first one. The triangle of Taylor and Ashe has the origin periods 1 to 10,
-so its latest diagonal is the calendar period 10.
+so its latest diagonal is the calendar period 10. A later calendar period
+raises: the cells of a later diagonal are [given](#start-from-given-cells).
 
 ```python exec="1" source="above" result="text" session="start"
 print(cl.predict_ultimate(as_of=8))
@@ -50,7 +51,9 @@ print(comparison.filter(pl.col("origin") >= 7))
 
     The factors of today are estimated with the cells that are predicted here,
     so the deviations are smaller than what a model of that time would have
-    shown. For the same reason, standard errors are not available with `as_of`.
+    shown. For the same reason, standard errors are not available with `as_of`:
+    their formulas assume that the predicted cells are not part of the
+    estimation, and would overstate the error.
     For a comparison of actual with expected claims, fit on the earlier
     triangle, see [Select a model by backtesting](model_selection.md).
 
@@ -59,7 +62,12 @@ period counts quarters. The fourth quarter of 2021 is `2021 * 4 + 3`.
 
 A [value that is unknown](triangles.md#values-that-are-unknown), i.e. null in
 `y`, is no cell to start from. An origin period starts from its latest known
-value at or before `as_of`, and is left out if it has none.
+value at or before `as_of`. This has two consequences:
+
+- If that value lies before `as_of`, the cells up to `as_of` are predicted as
+  well. The cash flow then has rows for `as_of` or earlier calendar periods.
+- An origin period without a known value up to `as_of` is left out, like one
+  that begins later. It is then also missing in the total.
 
 ## Start from given cells
 
@@ -76,7 +84,9 @@ last_year = (X["origin"] + X["dev"] - 1 <= 9).to_numpy()
 model = rs.ChainLadder().fit(X.filter(last_year), y.filter(last_year))
 
 today = df.filter(pl.col("origin") + pl.col("dev") - 1 == 10)
-latest = today.select("origin", latest_dev="dev", latest="claims")
+latest = today.select(
+    "origin", latest_dev=pl.col("dev").clip(upper_bound=9), latest="claims"
+)
 print(
     model.predict_ultimate(latest=latest, return_std=True).select(
         "origin", "latest_dev", "latest", "ultimate", "std"
@@ -86,11 +96,24 @@ print(
 
 - **An origin period need not be in the training data.** Origin period 10 is
   new. Its group has to be known, because the factors belong to a group.
-- **An origin period beyond the end of development is fully developed.** The
-  model of last year has factors up to lag 9. Origin period 1 is at lag 10
-  now, so its ultimate is its given value.
+- **A cell has to lie within the lags of the model.** The model of last year
+  ends at lag 9 and knows nothing about the development after it. Origin
+  period 1 is at lag 10 today, which raises. It is therefore given at lag 9,
+  the last lag of the model, with `clip`. An origin period at the last lag is
+  at the end of development: its ultimate is its value, times the tail factor
+  if the model has one.
 - **Standard errors are available.** They are those of the model, given these
-  cells.
+  cells. They hold for cells that the factors are not estimated from, as
+  here. For cells of the training data they overstate the error, as with
+  `as_of`.
+
+!!! note "What the model of last year cannot know"
+
+    Origin period 2 is at lag 9 and gets a reserve of zero, although a fit on
+    the triangle of today would develop it to lag 10. The longer a model is
+    used, the more origin periods reach its last lag. A
+    [tail factor](smoothing_and_tail.md#add-a-tail-factor) covers the development after it, as
+    one step from the last lag.
 
 The cells may also carry other values than the observed ones, e.g. to see what
 a large claim in the latest origin period does to its ultimate:
@@ -104,5 +127,37 @@ print(cl.predict_ultimate(latest=what_if))
 
 For `BornhuetterFerguson`, the factors, the priors and the loss ratio of Cape
 Cod stay as fitted. Only the latest value and the share developed are those of
-the cells to start from. Origin periods without a prior are not predicted, and
-this includes origin periods that are not in the training data.
+the cells to start from. Origin periods without a prior are not predicted.
+
+An origin period that is not in the training data has no prior from `fit`. The
+frame `latest` brings it, in one more column:
+
+| Prior of the model | Column of `latest` | Prior of the origin period |
+|---|---|---|
+| A frame | `prior` | The given value |
+| `LossRatio` or `CapeCod` | The exposure column, e.g. `premium` | The given exposure times the loss ratio of `fit` |
+
+Where the column is null, an origin period keeps what `fit` has determined. A
+value takes its place, also for an origin period of the training data.
+
+In the example of Wüthrich and Merz, the model is fitted at the end of the
+year with the accident years 0 to 9. One period later, accident year 10 has
+its first claims:
+
+```python exec="1" source="above" result="text" session="start"
+from reserving.datasets import load_wuthrich_merz
+
+wm = load_wuthrich_merz()
+prior = wm.select("origin", "prior").unique()
+bf = rs.BornhuetterFerguson(rs.ChainLadder(), prior=prior)
+bf.fit(wm.select("origin", "dev"), wm["claims"])
+
+new_year = pl.DataFrame(
+    {"origin": [10], "latest_dev": [0], "latest": [6.1e6], "prior": [11.9e6]}
+)
+print(bf.predict_ultimate(latest=new_year))
+```
+
+The loss ratio of a new origin period is the given number or the row of the
+frame of `LossRatio`, which may have rows for origin periods that are yet to
+come. For `CapeCod` it is the estimate of `fit` for this origin period.

@@ -20,6 +20,11 @@ class BasePrior(BaseEstimator, ABC):
     A prior is a parameter object of `BornhuetterFerguson`. It holds no fitted
     state: what it estimates is stored by the estimator in `prior_`. Subclasses
     store the parameter `exposure` and implement `_loss_ratio`.
+
+    The loss ratio is asked for twice: by `fit` for the origin periods of the
+    training data, and by a prediction that starts from given cells for the
+    origin periods that got none in `fit`, e.g. new ones. Both times it is
+    estimated from the training data only.
     """
 
     exposure: str
@@ -30,11 +35,17 @@ class BasePrior(BaseEstimator, ABC):
             raise TypeError(msg)
 
     @abstractmethod
-    def _loss_ratio(self, origins: pl.DataFrame, keys: Keys) -> pl.DataFrame:
-        """Loss ratio of the origin periods.
+    def _loss_ratio(
+        self, targets: pl.DataFrame, origins: pl.DataFrame, keys: Keys
+    ) -> pl.DataFrame:
+        """Loss ratio of origin periods.
 
         Parameters
         ----------
+        targets : polars.DataFrame
+            The origin periods that need a loss ratio, with the group columns,
+            the origin column and `exposure`. In `fit` these are the rows of
+            `origins`.
         origins : polars.DataFrame
             One row per origin period of the training data, sorted, with the
             group columns, the origin column and
@@ -48,8 +59,8 @@ class BasePrior(BaseEstimator, ABC):
         Returns
         -------
         polars.DataFrame
-            The group columns, the origin column and `loss_ratio`. An origin
-            period without a row, or with null, has no loss ratio.
+            The group columns, the origin column and `loss_ratio` of `targets`.
+            An origin period without a row, or with null, has no loss ratio.
         """
 
 
@@ -66,7 +77,10 @@ class LossRatio(BasePrior):
         applies to all origin periods. A frame gives one value per origin
         period: it needs the origin column and the column `loss_ratio`. If it
         has group columns, a value applies to these groups, otherwise to all.
-        An origin period without a row, or with null, has no prior.
+        An origin period without a row, or with null, has no prior. The frame
+        may have rows for origin periods that are not in the training data
+        yet: they apply once such an origin period is given to a `predict`
+        method with `latest`.
     exposure : str
         Column of `X` with the exposure of the origin period, e.g. the premium.
         It has to be positive and the same in all rows of an origin period.
@@ -120,12 +134,14 @@ class LossRatio(BasePrior):
             )
             raise ValueError(msg)
 
-    def _loss_ratio(self, origins: pl.DataFrame, keys: Keys) -> pl.DataFrame:
+    def _loss_ratio(
+        self, targets: pl.DataFrame, origins: pl.DataFrame, keys: Keys
+    ) -> pl.DataFrame:
         if isinstance(self.loss_ratio, pl.DataFrame):
             return check_origin_values(
-                self.loss_ratio, keys, origins, column="loss_ratio"
+                self.loss_ratio, keys, targets, column="loss_ratio"
             )
-        return origins.select(
+        return targets.select(
             *keys.series, loss_ratio=pl.lit(float(self.loss_ratio), dtype=pl.Float64)
         )
 
@@ -183,6 +199,12 @@ class CapeCod(BasePrior):
     The estimated loss ratio refers to the end of development of the fitted
     pattern. Without a tail, it is the loss ratio at the last development lag.
 
+    An origin period that is not in the training data, which a `predict`
+    method gets with `latest`, has the loss ratio of the formula above with
+    the origin periods $k$ of the training data: the one of its group, or
+    with `decay` below 1 the one that weights them by their distance to it.
+    With a `decay` of 0 it has none.
+
     References
     ----------
     Bühlmann, H. (1983). Estimation of IBNR reserves by the methods chain
@@ -226,7 +248,9 @@ class CapeCod(BasePrior):
             msg = f"decay must be a number between 0 and 1, got {self.decay!r}."
             raise ValueError(msg)
 
-    def _loss_ratio(self, origins: pl.DataFrame, keys: Keys) -> pl.DataFrame:
+    def _loss_ratio(
+        self, targets: pl.DataFrame, origins: pl.DataFrame, keys: Keys
+    ) -> pl.DataFrame:
         used = origins.filter(pl.col("exposure").is_not_null()).sort(keys.series)
         undefined = used.filter(pl.col("developed").is_null())
         if undefined.height > 0:
@@ -241,21 +265,36 @@ class CapeCod(BasePrior):
                 "estimator."
             )
             raise ValueError(msg)
+        targets = targets.filter(pl.col("exposure").is_not_null()).sort(keys.series)
         origin = used[keys.origin].cast(pl.Int64).to_numpy()
         claims = used["latest"].to_numpy()
         used_up = (used["developed"] * used["exposure"]).to_numpy()
-        loss_ratio = np.full(used.height, np.nan)
-        for _, rows in group_slices(used, keys.groups):
+        target_origin = targets[keys.origin].cast(pl.Int64).to_numpy()
+        sources = {
+            tuple(key.values()): rows for key, rows in group_slices(used, keys.groups)
+        }
+        loss_ratio = np.full(targets.height, np.nan)
+        for key, rows in group_slices(targets, keys.groups):
+            source = sources.get(tuple(key.values()))
+            if source is None:
+                # No origin period of the group has an exposure.
+                continue
             if self.decay == 1:
                 # One loss ratio for the group, the same to the last digit.
-                loss_ratio[rows] = claims[rows].sum() / used_up[rows].sum()
+                loss_ratio[rows] = claims[source].sum() / used_up[source].sum()
                 continue
-            distance = np.abs(origin[rows, None] - origin[None, rows])
-            # A decay of 0 leaves the origin period itself: 0 ** 0 is 1.
+            distance = np.abs(target_origin[rows, None] - origin[None, source])
+            # A decay of 0 leaves the origin period itself: 0 ** 0 is 1. For
+            # an origin period that is not among the used ones, nothing is
+            # left, and 0 / 0 is no loss ratio.
             weight = float(self.decay) ** distance
-            loss_ratio[rows] = (weight @ claims[rows]) / (weight @ used_up[rows])
-        return used.select(
-            *keys.series, loss_ratio=pl.Series(loss_ratio, dtype=pl.Float64)
+            with np.errstate(invalid="ignore"):
+                loss_ratio[rows] = (weight @ claims[source]) / (
+                    weight @ used_up[source]
+                )
+        return targets.select(
+            *keys.series,
+            loss_ratio=pl.Series(loss_ratio, dtype=pl.Float64).fill_nan(None),
         )
 
 
@@ -277,9 +316,9 @@ def check_origin_values(
     keys : Keys
         Names of the key columns.
     origins : polars.DataFrame
-        The origin periods of the training data. They define the types of the
-        key columns. All rows of `values` are validated. Those of other
-        origin periods are ignored afterwards.
+        The origin periods that need a value, in `fit` those of the training
+        data. They define the types of the key columns. All rows of `values`
+        are validated. Those of other origin periods are ignored afterwards.
     column : str
         Column with the value. The parameter that takes the frame has the
         same name.
@@ -342,6 +381,45 @@ def check_origin_values(
         groups = origins.select(keys.groups).unique()
         values = join(groups, values, on=on_groups, how="inner")
     return origins.select(keys.series).join(values, on=keys.series, how="inner")
+
+
+def check_given_values(
+    values: pl.DataFrame, column: str, *, positive: bool
+) -> pl.Series:
+    """Validate a column of the argument `latest` with a prior or an exposure.
+
+    Parameters
+    ----------
+    values : polars.DataFrame
+        The origin periods of `latest`, with `column`.
+    column : str
+        Column with the value. Null means that there is none.
+    positive : bool
+        Whether a value has to be positive, as an exposure, or may be zero,
+        as a prior.
+
+    Returns
+    -------
+    polars.Series
+        The values as Float64.
+    """
+    dtype = values.schema[column]
+    # A column of nulls only has the type Null if it was built without one.
+    if not (dtype.is_numeric() or dtype == pl.Null):
+        msg = f"The column {column!r} of latest must be numeric, got dtype {dtype}."
+        raise TypeError(msg)
+    result = values[column].cast(pl.Float64)
+    valid = result.is_finite() & ((result > 0) if positive else (result >= 0))
+    invalid = values.filter(~valid.fill_null(value=True))
+    if invalid.height > 0:
+        what = "positive" if positive else "non-negative"
+        msg = (
+            f"The column {column!r} of latest must have {what} finite values, "
+            "or null for an origin period that keeps what fit has determined. "
+            f"Invalid rows:{describe_rows(invalid)}"
+        )
+        raise ValueError(msg)
+    return result
 
 
 def exposure_per_origin(X: pl.DataFrame, column: str, keys: Keys) -> pl.DataFrame:
